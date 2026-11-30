@@ -1,5 +1,5 @@
 import { expect, test, mock } from 'claude-code/testing'
-import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, ytCells, ytClip } from './register'
+import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, masiaQuota, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, ytCells, ytClip } from './register'
 
 const state = async ($: any) => {
   const r = await $.command.run({ command: 'nerv', args: 'debug' })
@@ -777,6 +777,14 @@ test('MODELOS: MásIA (clave de Telecom) va con las cuentas de trabajo, justo an
   expect(g[1]!.models).toEqual(['masia/claude-opus-5.5', 'masia/gemini-4-neon'])
 })
 
+test('MODELOS: la cuota de MásIA sale de la cache de la barra de cuotas', () => {
+  const cache = { claude: { at: 1, rows: [['Semana', 58, null]] }, másia: { at: 2, rows: [['Saldo 37.50/50.00', 25, '2026-12-01T12:00:00+00:00']] } }
+  expect(masiaQuota(cache)).toEqual({ left: 37.5, top: 50, pct: 25, reset: '1/12' })
+  expect(masiaQuota({ másia: { rows: [['Saldo 0.00/50.00', 140, null]] } })).toEqual({ left: 0, top: 50, pct: 100, reset: '' })
+  expect(masiaQuota({ deepseek: { rows: [['Saldo 41.83', 57, null]] } })).toBeUndefined()
+  expect(masiaQuota(undefined)).toBeUndefined()
+})
+
 test('MODELOS: el relanzado reanuda en fork por el CPAM sin la key, o vuelve a Anthropic', () => {
   const sid = '0b7c1d2e-1111-2222-3333-444455556666'
   const cpam = mdlLaunchCmd({ id: 'nan/qwen3.8-flash', sid, keyHelper: '/h/.local/bin/claude-go-key' })
@@ -826,6 +834,29 @@ test('MODELOS: la pestaña lista los grupos y elegir wibond avisa que es la cuen
   // Tocar de nuevo el elegido lo suelta.
   await m.press({ key: 'mdl-wibond/claude-opus-5-5' })
   expect(JSON.stringify(await m.drawn())).not.toContain('"mdl-swap"')
+})
+
+test('MODELOS: el grupo MásIA muestra la cuota de la clave y avisa que es de trabajo', async ($, on) => {
+  mock.env(on, { HOME: '/h' })
+  mock.store(on)
+  on('fs.read', async () => ({ value: '' }))
+  on('process.run', async (_$: any, e: any) => {
+    const cmd = e.argv[0] === 'sh' ? String(e.argv[2]) : ''
+    if (cmd.includes('/v1/models')) return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'masia/claude-opus-5.5' }, { id: 'claude-sonnet-5' }] }), stderr: '' } }
+    if (cmd.includes('waybar-ai-usage-cache.json')) return { value: { exitCode: 0, stdout: JSON.stringify({ másia: { at: 1, rows: [['Saldo 37.50/50.00', 25, '2026-12-01T12:00:00+00:00']] } }), stderr: '' } }
+    return { value: { exitCode: 1, stdout: '', stderr: '' } }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  let text = JSON.stringify(await m.drawn())
+  expect(text).toContain('MásIA (Telecom, trabajo)')
+  expect(text).toContain('US$ 37.50 de 50')
+  expect(text).toContain('se reinicia el 1/12')
+  await m.press({ key: 'mdl-masia/claude-opus-5.5' })
+  text = JSON.stringify(await m.drawn())
+  expect(text).toContain('clave de TRABAJO (Telecom)')
 })
 
 test('MODELOS: elegir un modelo muestra sus acciones justo debajo de su grupo, antes del siguiente', async ($, on) => {

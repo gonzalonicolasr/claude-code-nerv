@@ -4247,6 +4247,18 @@ export const fitSegs = (segs: readonly StatusSeg[], cols: number) => {
 
 let mdl: { ids: string[]; emails: Record<string, string>; at: number; err: string; busy: boolean } = { ids: [], emails: {}, at: 0, err: '', busy: false }
 let mdlCpam = false
+// Cuota de MásIA (clave de Telecom). La consulta la barra de cuotas (ai-usage-notch) y la deja en su
+// cache como "Saldo <queda>/<tope>"; acá sólo se lee, para no repetir ni la clave ni el pedido.
+export const masiaQuota = (cache: any) => {
+  const c = cache?.['másia']
+  const row = c?.rows?.[0]
+  const m = /^Saldo ([\d.]+)\/([\d.]+)$/.exec(String(row?.[0] ?? ''))
+  if (!m) return undefined
+  const d = new Date(typeof row[2] === 'string' ? row[2] : NaN)
+  return { left: Number(m[1]), top: Number(m[2]), pct: Math.max(0, Math.min(100, Number(row[1]) || 0)), reset: isNaN(+d) ? '' : `${d.getDate()}/${d.getMonth() + 1}` }
+}
+let mdlMasia: ReturnType<typeof masiaQuota>
+const QUOTA_CACHE = '$HOME/.cache/waybar-ai-usage-cache.json'
 let mdlQuery = ''
 let mdlPick = ''
 let mdlNote = ''
@@ -4376,6 +4388,12 @@ async function refreshModels($: any, force = false) {
     for (const a of scan.auth) if (a.prefix && a.email) emails[a.prefix] = a.email
     mdl = { ids, emails, at: now(), err: '', busy: false }
     mdlSig = scan.sig
+    const q = ids.some((id) => id.startsWith('masia/')) ? await $.process.run(['sh', '-c', `cat "${QUOTA_CACHE}"`], { timeoutMs: 4000 }).catch(() => undefined) : undefined
+    try {
+      mdlMasia = q?.exitCode === 0 ? masiaQuota(JSON.parse(q.stdout || '{}')) : undefined
+    } catch {
+      mdlMasia = undefined
+    }
     await $.store.set('mdlCache', { ids, emails, at: mdl.at }).catch(() => undefined)
   } catch (err: any) {
     mdl.err = clip(String(err?.message || err), 60)
@@ -4605,6 +4623,20 @@ function drawModels($: any, e: any, out: any[], h: any) {
     const picked = mdlPick && g.models.includes(mdlPick) ? mdlPick : ''
     out.push(
       card('mdl-' + g.key, `${g.label}${g.prefix ? ' · ' + g.prefix + '/' : ''} (${g.models.length})`, picked && mdlSplit(picked).prefix === 'wibond' ? C.red : color, [
+        ...(g.prefix === 'masia' && mdlMasia
+          ? [
+              t(
+                [
+                  span('cuota ', C.muted),
+                  span(dots(mdlMasia.pct, 10) + ' ', mdlMasia.pct >= 90 ? C.red : mdlMasia.pct >= 70 ? C.amber : C.lime),
+                  span(`US$ ${mdlMasia.left.toFixed(2)} de ${mdlMasia.top.toFixed(0)}`, C.text),
+                  ...(mdlMasia.reset ? [span(` · se reinicia el ${mdlMasia.reset}`, C.dim)] : []),
+                ],
+                undefined,
+                { wrap: 'wrap' },
+              ),
+            ]
+          : []),
         Box({
           key: 'mdl-list-' + g.key,
           flexDirection: 'row',
