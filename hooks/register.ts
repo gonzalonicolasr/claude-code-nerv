@@ -4080,7 +4080,7 @@ export const mdlGroups = (ids: readonly string[], emails: Record<string, string>
     const key = prefix ? 'p:' + prefix : mdlFamily(name)
     if (!by.has(key)) {
       const who = emails[prefix] ? ' · ' + emails[prefix].split('@')[0] : ''
-      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : prefix === 'masia' ? 'MásIA (Telecom, trabajo)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
+      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : prefix === 'masia' ? 'MásIA (trabajo)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
       by.set(key, { key: prefix ? prefix : key, label, prefix, models: [] })
     }
     by.get(key)!.models.push(id)
@@ -4247,7 +4247,7 @@ export const fitSegs = (segs: readonly StatusSeg[], cols: number) => {
 
 let mdl: { ids: string[]; emails: Record<string, string>; at: number; err: string; busy: boolean } = { ids: [], emails: {}, at: 0, err: '', busy: false }
 let mdlCpam = false
-// Cuota de MásIA (clave de Telecom). La consulta la barra de cuotas (ai-usage-notch) y la deja en su
+// Cuota de MásIA (clave de trabajo). La consulta la barra de cuotas (ai-usage-notch) y la deja en su
 // cache como "Saldo <queda>/<tope>"; acá sólo se lee, para no repetir ni la clave ni el pedido.
 export const masiaQuota = (cache: any) => {
   const c = cache?.['másia']
@@ -4598,8 +4598,8 @@ function drawModels($: any, e: any, out: any[], h: any) {
     const dim = mdlDim(id)
     const rows: any[] = [t([span('▶ ', C.lime, { bold: true }), span(clip(id, w - 4), C.text, { bold: true })])]
     if (mdlSplit(id).prefix === 'wibond') rows.push(t([span('⚠ usa la cuenta de TRABAJO (Wibond)', C.red, { bold: true })]))
-    // MásIA es el gateway de IA de Telecom: la clave es de trabajo, con tope mensual, y registra lo que se le manda.
-    if (mdlSplit(id).prefix === 'masia') rows.push(t([span('⚠ usa la clave de TRABAJO (Telecom): tope de USD 50 por mes', C.red, { bold: true })], undefined, { wrap: 'wrap' }))
+    // MásIA es un gateway de IA del trabajo: la clave es de trabajo, con tope mensual, y registra lo que se le manda.
+    if (mdlSplit(id).prefix === 'masia') rows.push(t([span('⚠ usa la clave de TRABAJO: tope de USD 50 por mes', C.red, { bold: true })], undefined, { wrap: 'wrap' }))
     // Refuseless contesta 400 a cualquier pedido con una imagen, y la imagen queda en el historial.
     if (mdlSplit(id).prefix === 'refuseless') rows.push(t([span('⚠ no ve imágenes: si la conversación tiene una, cada mensaje da 400', C.amber)], undefined, { wrap: 'wrap' }))
     if (dim) rows.push(t([span(`⚠ ${dim === 'no chat' ? 'no es un modelo de chat' : 'antes falló en Claude Code: ' + dim}`, C.amber)]))

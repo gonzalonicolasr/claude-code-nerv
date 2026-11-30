@@ -771,9 +771,9 @@ test('MODELOS: el filtro busca en id y etiqueta y marca los rotos conocidos', ()
   expect(mdlGroups(['refuseless/glm-5.3-abliterated'])[0]!.label).toBe('Refuseless (abliterated)')
 })
 
-test('MODELOS: MásIA (clave de Telecom) va con las cuentas de trabajo, justo antes de Wibond', () => {
+test('MODELOS: MásIA (clave de trabajo) va con las cuentas de trabajo, justo antes de Wibond', () => {
   const g = mdlGroups(['wibond/claude-opus-5-5', 'masia/claude-opus-5.5', 'masia/gemini-4-neon', 'ds/deepseek-flash'])
-  expect(g.map((x) => x.label)).toEqual(['DeepSeek (API oficial)', 'MásIA (Telecom, trabajo)', 'Wibond (trabajo)'])
+  expect(g.map((x) => x.label)).toEqual(['DeepSeek (API oficial)', 'MásIA (trabajo)', 'Wibond (trabajo)'])
   expect(g[1]!.models).toEqual(['masia/claude-opus-5.5', 'masia/gemini-4-neon'])
 })
 
@@ -851,12 +851,12 @@ test('MODELOS: el grupo MásIA muestra la cuota de la clave y avisa que es de tr
   await $.command.run({ command: 'nerv', args: 'modelos' })
   const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
   let text = JSON.stringify(await m.drawn())
-  expect(text).toContain('MásIA (Telecom, trabajo)')
+  expect(text).toContain('MásIA (trabajo)')
   expect(text).toContain('US$ 37.50 de 50')
   expect(text).toContain('se reinicia el 1/12')
   await m.press({ key: 'mdl-masia/claude-opus-5.5' })
   text = JSON.stringify(await m.drawn())
-  expect(text).toContain('clave de TRABAJO (Telecom)')
+  expect(text).toContain('clave de TRABAJO: tope')
 })
 
 test('MODELOS: elegir un modelo muestra sus acciones justo debajo de su grupo, antes del siguiente', async ($, on) => {
