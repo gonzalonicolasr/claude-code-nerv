@@ -1808,7 +1808,7 @@ function drawOrqModelos($: any, e: any, h: any) {
     ]),
   )
   const cuentas = orqMdlCuentas(mdl.ids, mdl.emails)
-  const colorDe = (prefix: string) => (prefix === 'wibond' ? C.red : prefix === 'nan' ? C.lime : prefix === 'ds' ? C.amber : prefix === 'refuseless' ? C.pink : prefix === 'mw' ? C.orange : /^ag/.test(prefix) ? C.cyan : C.violet)
+  const colorDe = (prefix: string) => (prefix === 'wibond' || prefix === 'masia' ? C.red : prefix === 'nan' ? C.lime : prefix === 'ds' ? C.amber : prefix === 'refuseless' ? C.pink : prefix === 'mw' ? C.orange : /^ag/.test(prefix) ? C.cyan : C.violet)
   if (!omCuenta) {
     const rows: any[] = [
       Box({
@@ -4071,7 +4071,7 @@ const mdlRank = (g: { key: string; prefix: string }) => {
   const ag = /^ag(\d*)$/.exec(g.prefix)
   if (ag) return 10 + Number(ag[1] || 1)
   if (g.prefix === 'mw') return 2
-  return g.prefix === 'wibond' ? 99 : 50
+  return g.prefix === 'wibond' ? 99 : g.prefix === 'masia' ? 98 : 50
 }
 export const mdlGroups = (ids: readonly string[], emails: Record<string, string> = {}): MdlGroup[] => {
   const by = new Map<string, MdlGroup>()
@@ -4080,7 +4080,7 @@ export const mdlGroups = (ids: readonly string[], emails: Record<string, string>
     const key = prefix ? 'p:' + prefix : mdlFamily(name)
     if (!by.has(key)) {
       const who = emails[prefix] ? ' · ' + emails[prefix].split('@')[0] : ''
-      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
+      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : prefix === 'masia' ? 'MásIA (Telecom, trabajo)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
       by.set(key, { key: prefix ? prefix : key, label, prefix, models: [] })
     }
     by.get(key)!.models.push(id)
@@ -4192,7 +4192,7 @@ export const acctBadge = (o: { model: string; cpam: boolean; configDir: string; 
     }
     const email = prefix ? o.emails[prefix] || '' : ''
     const who = prefix ? (email ? `${prefix}·${local(email)}` : prefix) : 'default'
-    return { who, tag: 'CPAM' as const, warn: /wibond/i.test(prefix + ' ' + email) }
+    return { who, tag: 'CPAM' as const, warn: /wibond|masia/i.test(prefix + ' ' + email) }
   }
   const dir = (o.configDir || '').replace(/\/+$/, '')
   const name = !dir || dir === `${o.home}/.claude` ? 'personal' : dir.split('/').pop()!.replace(/^\.?claude-?/i, '').toLowerCase() || 'personal'
@@ -4580,6 +4580,8 @@ function drawModels($: any, e: any, out: any[], h: any) {
     const dim = mdlDim(id)
     const rows: any[] = [t([span('▶ ', C.lime, { bold: true }), span(clip(id, w - 4), C.text, { bold: true })])]
     if (mdlSplit(id).prefix === 'wibond') rows.push(t([span('⚠ usa la cuenta de TRABAJO (Wibond)', C.red, { bold: true })]))
+    // MásIA es el gateway de IA de Telecom: la clave es de trabajo, con tope mensual, y registra lo que se le manda.
+    if (mdlSplit(id).prefix === 'masia') rows.push(t([span('⚠ usa la clave de TRABAJO (Telecom): tope de USD 50 por mes', C.red, { bold: true })], undefined, { wrap: 'wrap' }))
     // Refuseless contesta 400 a cualquier pedido con una imagen, y la imagen queda en el historial.
     if (mdlSplit(id).prefix === 'refuseless') rows.push(t([span('⚠ no ve imágenes: si la conversación tiene una, cada mensaje da 400', C.amber)], undefined, { wrap: 'wrap' }))
     if (dim) rows.push(t([span(`⚠ ${dim === 'no chat' ? 'no es un modelo de chat' : 'antes falló en Claude Code: ' + dim}`, C.amber)]))
@@ -4599,7 +4601,7 @@ function drawModels($: any, e: any, out: any[], h: any) {
     return rows
   }
   for (const g of groups) {
-    const color = g.prefix === 'wibond' ? C.red : g.prefix === 'nan' ? C.lime : g.prefix === 'ds' ? C.amber : g.prefix === 'refuseless' ? C.pink : g.prefix === 'mw' ? C.orange : /^ag/.test(g.prefix) ? C.cyan : g.key === 'claude' ? C.orange : C.violet
+    const color = g.prefix === 'wibond' || g.prefix === 'masia' ? C.red : g.prefix === 'nan' ? C.lime : g.prefix === 'ds' ? C.amber : g.prefix === 'refuseless' ? C.pink : g.prefix === 'mw' ? C.orange : /^ag/.test(g.prefix) ? C.cyan : g.key === 'claude' ? C.orange : C.violet
     const picked = mdlPick && g.models.includes(mdlPick) ? mdlPick : ''
     out.push(
       card('mdl-' + g.key, `${g.label}${g.prefix ? ' · ' + g.prefix + '/' : ''} (${g.models.length})`, picked && mdlSplit(picked).prefix === 'wibond' ? C.red : color, [

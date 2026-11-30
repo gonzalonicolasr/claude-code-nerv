@@ -771,6 +771,12 @@ test('MODELOS: el filtro busca en id y etiqueta y marca los rotos conocidos', ()
   expect(mdlGroups(['refuseless/glm-5.3-abliterated'])[0]!.label).toBe('Refuseless (abliterated)')
 })
 
+test('MODELOS: MásIA (clave de Telecom) va con las cuentas de trabajo, justo antes de Wibond', () => {
+  const g = mdlGroups(['wibond/claude-opus-5-5', 'masia/claude-opus-5.5', 'masia/gemini-4-neon', 'ds/deepseek-flash'])
+  expect(g.map((x) => x.label)).toEqual(['DeepSeek (API oficial)', 'MásIA (Telecom, trabajo)', 'Wibond (trabajo)'])
+  expect(g[1]!.models).toEqual(['masia/claude-opus-5.5', 'masia/gemini-4-neon'])
+})
+
 test('MODELOS: el relanzado reanuda en fork por el CPAM sin la key, o vuelve a Anthropic', () => {
   const sid = '0b7c1d2e-1111-2222-3333-444455556666'
   const cpam = mdlLaunchCmd({ id: 'nan/qwen3.8-flash', sid, keyHelper: '/h/.local/bin/claude-go-key' })
