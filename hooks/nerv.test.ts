@@ -3322,6 +3322,8 @@ const olimpoSession = async (
     wsJson?: number
     mapa?: (url: string) => { ok: boolean; status?: number; text: string } | undefined
     tareas?: (url: string) => { ok: boolean; status?: number; text: string } | undefined
+    enfocar?: () => { ok: boolean; status?: number; text: string } | undefined
+    enfocarCliExit?: number
     props?: any
   } = {},
 ) => {
@@ -3338,7 +3340,7 @@ const olimpoSession = async (
     if (argv[0] === '/x/estado') return { value: { exitCode: 0, stdout: JSON.stringify(ORQ_JSON), stderr: '' } }
     if (argv[0] === 'orq' && argv[1] === 'workspace') return { value: { exitCode: 0, stdout: JSON.stringify({ ws: opts.wsJson ?? 1 }), stderr: '' } }
     if (argv[0] === 'orq' && argv[1] === 'olimpo') return { value: { exitCode: 0, stdout: 'Olimpo en http://127.0.0.1:7790\n', stderr: '' } }
-    if (argv[0] === 'orq' && argv[1] === 'enfocar') return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (argv[0] === 'orq' && argv[1] === 'enfocar') return { value: { exitCode: opts.enfocarCliExit ?? 0, stdout: '', stderr: '' } }
     return { value: { exitCode: 1, stdout: '', stderr: '' } }
   })
   on('http.fetch', async (_$: any, e: any) => {
@@ -3356,7 +3358,11 @@ const olimpoSession = async (
       if (!res) throw new Error('ECONNREFUSED')
       return { value: res }
     }
-    if (url.includes('/api/enfocar')) return { value: { ok: true, status: 200, text: '{"ok":true}' } }
+    if (url.includes('/api/enfocar')) {
+      const res = opts.enfocar ? opts.enfocar() : { ok: true, status: 200, text: '{"ok":true}' }
+      if (!res) throw new Error('ECONNREFUSED')
+      return { value: res }
+    }
     return { value: { ok: false, status: 404, text: '{"error":"no existe"}' } }
   })
   on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
@@ -3396,6 +3402,7 @@ test('OLIMPO puro: parsers, filtros de tareas y formatos', () => {
   expect(olimpoCosto(null, 2)).toBe('—')
   expect(olimpoEstadoInfo('blocked').glyph).toBe('⚠')
   expect(olimpoEstadoInfo('cuenta_cortada').label).toBe('sin cuenta')
+  expect(olimpoEstadoInfo('unknown')).toEqual({ glyph: '◌', label: 'desconocido', kind: 'dim' })
 })
 
 test('OLIMPO en ORQ: respeta ORQ_WS, muestra frentes, proyectos, contexto, orden y tareas, y enfoca vía /api/enfocar', async ($, on) => {
@@ -3443,16 +3450,60 @@ test('OLIMPO en ORQ: sin ORQ_WS lee el workspace desde orq workspace --json y /n
   expect(await m.find({ key: 'ol-head' })).toBeDefined()
 })
 
-test('OLIMPO en ORQ: si el server está caído lo levanta con orq olimpo --sin-ventana y reintenta', async ($, on) => {
-  let intentos = 0
-  const { m, ran } = await olimpoSession($, on, {
-    env: { ORQ_WS: '2' },
-    mapa: () => (++intentos === 1 ? undefined : { ok: true, status: 200, text: JSON.stringify(OLIMPO_MAPA_SAMPLE) }),
+test('OLIMPO en ORQ: si el server está caído lo levanta con --puerto y rearranca una vez si después vuelve a caer', async ($, on) => {
+  let caido = true
+  let fallaReintento = false
+  const { m, clock, ran } = await olimpoSession($, on, {
+    env: { ORQ_WS: '2', OLIMPO_PUERTO: '7799' },
+    mapa: () => {
+      if (caido) {
+        if (!fallaReintento) caido = false
+        return undefined
+      }
+      return { ok: true, status: 200, text: JSON.stringify(OLIMPO_MAPA_SAMPLE) }
+    },
   })
+  const boots = () => ran.filter((a) => a.join(' ') === 'orq olimpo --sin-ventana --puerto 7799').length
   await m.press({ key: 'orqtab-olimpo' })
   for (let i = 0; i < 40 && !(await m.find({ key: 'ol-f-nerv-olimpo' })); i++) await new Promise((r) => setTimeout(r, 10))
-  expect(ran.some((a) => a.join(' ') === 'orq olimpo --sin-ventana')).toBe(true)
+  expect(boots()).toBe(1)
   expect(await m.find({ key: 'ol-f-nerv-olimpo' })).toBeDefined()
+  // Si luego el server se apaga por inactividad, vuelve a arrancarlo una vez en el siguiente poll.
+  caido = true
+  fallaReintento = true
+  await clock.advance(2000)
+  for (let i = 0; i < 40 && boots() < 2; i++) await new Promise((r) => setTimeout(r, 10))
+  expect(boots()).toBe(2)
+  // Si el rearranque no logra levantarlo, el próximo poll no entra en bucle.
+  await clock.advance(2000)
+  await new Promise((r) => setTimeout(r, 30))
+  expect(boots()).toBe(2)
+})
+
+test('OLIMPO en ORQ: /api/enfocar con 200 {ok:false} hace fallback y avisa si falla, y traduce corte clave', async ($, on) => {
+  const mapaConClave = {
+    ...OLIMPO_MAPA_SAMPLE,
+    estado: {
+      ...OLIMPO_MAPA_SAMPLE.estado,
+      workers: [
+        ...OLIMPO_MAPA_SAMPLE.estado.workers,
+        { nombre: 'w-clave', tipo: 'coding', estado: 'cuenta_cortada', proyecto: '/home/gonza/projects/nerv', modelo: 'gon/claude-sonnet-4-6', esfuerzo: 'medium', tiempo: '3m', actividad: '', te_necesita: '', corte: { motivo: 'clave', cuenta: 'gon' } },
+      ],
+    },
+  }
+  const { m, ran } = await olimpoSession($, on, {
+    env: { ORQ_WS: '2' },
+    mapa: () => ({ ok: true, status: 200, text: JSON.stringify(mapaConClave) }),
+    enfocar: () => ({ ok: true, status: 200, text: '{"ok":false}' }),
+    enfocarCliExit: 1,
+  })
+  await m.press({ key: 'orqtab-olimpo' })
+  for (let i = 0; i < 40 && !(await m.find({ key: 'ol-w-nerv-olimpo' })); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(JSON.stringify(await m.drawn())).toContain('clave inválida o vencida')
+  await m.press({ key: 'ol-w-nerv-olimpo' })
+  for (let i = 0; i < 40 && !ran.some((a) => a.join(' ') === 'orq enfocar nerv-olimpo'); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(ran.some((a) => a.join(' ') === 'orq enfocar nerv-olimpo')).toBe(true)
+  expect(JSON.stringify(await m.drawn())).toContain('no pude poner al frente a nerv-olimpo')
 })
 
 for (const [name, props, inner] of [

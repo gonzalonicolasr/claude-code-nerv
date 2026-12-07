@@ -2198,12 +2198,14 @@ export const olimpoEstadoInfo = (estado: string): { glyph: string; label: string
   if (estado === 'done') return { glyph: '✓', label: 'listo', kind: 'ok' }
   if (estado === 'idle') return { glyph: '○', label: 'escuchando', kind: 'dim' }
   if (estado === 'cerrado') return { glyph: '○', label: 'cerrado', kind: 'dim' }
+  if (estado === 'unknown') return { glyph: '◌', label: 'desconocido', kind: 'dim' }
   return { glyph: '◌', label: estado || 'desconocido', kind: 'dim' }
 }
 
 const OLIMPO_CORTE_LABEL: Record<string, string> = {
   sin_saldo: 'sin saldo',
   limite: 'límite de uso',
+  clave: 'clave inválida o vencida',
 }
 const OLIMPO_TAREA_FILTRO_LABEL: Record<OlimpoTareaFiltro, string> = {
   en_curso: 'en curso',
@@ -2220,6 +2222,7 @@ const OLIMPO_TAREA_ESTADO: Record<string, { label: string; kind: 'work' | 'bad' 
   terminada: { label: 'terminada', kind: 'dim' },
 }
 
+let olimpoPort = 7790
 let olimpoUrl = 'http://127.0.0.1:7790'
 let olimpoSessionWs = 1
 let olimpoWs = 1
@@ -2270,7 +2273,7 @@ async function refreshOlimpoMapa($: any, force = false) {
       olimpoBooted = true
       olimpoErr = 'levantando Olimpo…'
       $.ui.invalidate('ui.render')
-      const boot = await $.process.run(['orq', 'olimpo', '--sin-ventana'], { timeoutMs: 8000 }).catch(() => undefined)
+      const boot = await $.process.run(['orq', 'olimpo', '--sin-ventana', '--puerto', String(olimpoPort)], { timeoutMs: 8000 }).catch(() => undefined)
       if (boot?.exitCode === 0) r = await olimpoGet($, q)
     }
     if (!r) {
@@ -2293,6 +2296,7 @@ async function refreshOlimpoMapa($: any, force = false) {
       }
       return
     }
+    olimpoBooted = false
     if (!force && r.text === olimpoMapaRaw && !olimpoErr) return
     const parsed = olimpoMapaParse(r.text)
     if (!parsed) {
@@ -2349,10 +2353,16 @@ async function olimpoEnfocar($: any, nombre: string) {
       body: JSON.stringify({ nombre, ws: olimpoWs }),
     })
     .catch(() => undefined)
-  if (r?.ok) return
+  let bodyOk = false
+  if (r?.ok) {
+    try {
+      bodyOk = JSON.parse(String(r.text ?? ''))?.ok === true
+    } catch {}
+    if (bodyOk) return
+  }
   const fb = await $.process.run(['orq', 'enfocar', nombre], { timeoutMs: 5000 }).catch(() => undefined)
   if (fb?.exitCode !== 0) {
-    olimpoNota = `✗ no pude enfocar ${nombre}`
+    olimpoNota = r?.ok ? `✗ no pude poner al frente a ${nombre} (¿está cerrado?)` : `✗ no pude enfocar ${nombre}`
     $.ui.invalidate('ui.render')
   }
 }
@@ -6178,7 +6188,8 @@ export function register(on: any) {
     orqView = orqRol
     orqSub = 'flujo'
     const olPort = Number((await $.env.get('OLIMPO_PUERTO').catch(() => '')) || '')
-    olimpoUrl = `http://127.0.0.1:${Number.isInteger(olPort) && olPort >= 1024 && olPort <= 65535 ? olPort : 7790}`
+    olimpoPort = Number.isInteger(olPort) && olPort >= 1024 && olPort <= 65535 ? olPort : 7790
+    olimpoUrl = `http://127.0.0.1:${olimpoPort}`
     const envWs = olimpoWsNum(await $.env.get('ORQ_WS').catch(() => ''))
     olimpoSessionWs = envWs ?? 1
     olimpoWs = olimpoSessionWs
