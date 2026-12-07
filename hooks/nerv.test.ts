@@ -1,5 +1,5 @@
 import { expect, test, mock } from 'claude-code/testing'
-import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, masiaQuota, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, ytCells, ytClip } from './register'
+import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, masiaQuota, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, olimpoWsNum, olimpoMapaParse, olimpoTareasParse, olimpoTareasFiltrar, olimpoTareasCuentas, olimpoTareasVacio, olimpoTokens, olimpoHace, olimpoCosto, olimpoEstadoInfo, ytCells, ytClip } from './register'
 
 const state = async ($: any) => {
   const r = await $.command.run({ command: 'nerv', args: 'debug' })
@@ -3238,4 +3238,248 @@ test('ORQ: el scroll de ORQ no se arrastra a las pestañas de NERV', async ($, o
   await m.press({ key: 'flap-nerv' })
   expect(await corrido(m)).toBe(0)
   expect(await m.find({ key: 'orq-scroll' })).toBeUndefined()
+})
+
+// ── Sub-pestaña 3: OLIMPO en ORQ ──
+const OLIMPO_MAPA_SAMPLE = {
+  ws: 2,
+  perfil: 'todo',
+  orquestador: 'working',
+  orquestador_etiqueta: 'orquestador · workspace 2',
+  costo_hoy: 1.45,
+  sin_costo_hoy: 1,
+  abiertos: { total: 4, fuera_de_perfil: 1, sin_respuesta: [] },
+  topes: { sesion: 15, ws: { abiertos: 3, tope: 20 }, pc: { abiertos: 5, tope: 25 }, sin_contar: [] },
+  workspaces: [
+    { numero: 1, nombre: null, color: '#a78bfa', abiertos: 2, llama: false },
+    { numero: 2, nombre: 'dev', color: '#fbbf24', abiertos: 3, llama: true },
+    { numero: 3, nombre: null, color: '#38bdf8', abiertos: 0, llama: false },
+  ],
+  contextos: [
+    { sesion: 'a4e317da-0438-4dbd-b47e-618b7f60a487', etiqueta: 'sesión a4e317da', tokens: 479847, nivel: 'tope', propia: true },
+    { sesion: 'bb238429-25c1-4dbf-a48e-5ee5f276eb17', etiqueta: 'sesión bb238429', tokens: 126183, nivel: '', propia: false },
+  ],
+  pedido: { texto: 'Llevar Olimpo al panel lateral de NERV', desde: '2026-12-07 11:58:00', fuente: 'chat', sesion: 'nerv', en_curso: true },
+  estado: {
+    orquestador: 'working',
+    workers: [
+      { nombre: 'nerv-olimpo', tipo: 'frontend', estado: 'working', proyecto: '/home/gonza/projects/nerv', modelo: 'gon/claude-sonnet-4-6', esfuerzo: 'medium', tiempo: '12m', actividad: 'editando register.ts', te_necesita: '' },
+      { nombre: 'rev-nerv-olimpo', tipo: 'review', estado: 'done', proyecto: '/home/gonza/projects/nerv', modelo: 'gon/claude-opus-4-6', esfuerzo: 'high', tiempo: '4m', actividad: 'todo ok', te_necesita: '', revisa: 'nerv-olimpo' },
+      { nombre: 'api-pagos-muy-largo-nombre', tipo: 'backend', estado: 'blocked', proyecto: '/home/gonza/proyectos-wibond/pagos', modelo: 'wibond/claude-opus-4-6', esfuerzo: 'high', tiempo: '25m', actividad: 'frenado', te_necesita: '¿uso staging o prod para la prueba?' },
+    ],
+  },
+  proyectos: [
+    { id: 'p0', nombre: 'nerv', sigla: 'NE', workers: ['nerv-olimpo'], ultima: '2026-12-07T11:58:00' },
+    { id: 'p1', nombre: 'WibondPagosBackend', sigla: 'WP', workers: ['api-pagos-muy-largo-nombre'], ultima: '2026-12-07T11:40:00' },
+    { id: 'p2', nombre: 'repo-quieto', sigla: 'RQ', workers: [], ultima: '2026-12-05T18:30:00' },
+  ],
+  cuelgan: { 'nerv-olimpo': ['rev-nerv-olimpo'] },
+  hijos: {},
+  frentes: [
+    {
+      nombre: 'api-pagos-muy-largo-nombre',
+      lider: false,
+      proyecto: 'WibondPagosBackend',
+      principal: 'api-pagos-muy-largo-nombre',
+      workers: ['api-pagos-muy-largo-nombre'],
+      trabajando: 0,
+      te_necesitan: 1,
+      estado: 'te_necesita',
+      espera: { de: 'gon', worker: 'api-pagos-muy-largo-nombre', texto: '¿uso staging o prod para la prueba?' },
+      ultimo: null,
+    },
+    {
+      nombre: 'nerv-olimpo',
+      lider: true,
+      proyecto: 'nerv',
+      principal: 'nerv-olimpo',
+      workers: ['nerv-olimpo', 'rev-nerv-olimpo'],
+      trabajando: 1,
+      te_necesitan: 0,
+      estado: 'trabajando',
+      espera: null,
+      ultimo: { texto: 'implementando sub-pestaña 3: OLIMPO', cuando: null, fuente: 'actividad' },
+    },
+  ],
+}
+
+const OLIMPO_TAREAS_SAMPLE = {
+  perfil: 'todo',
+  en_curso: 2,
+  fuera: 0,
+  tareas: [
+    { tarea: '5091', proyecto: 'WibondPagosBackend', workers: ['api-pagos-muy-largo-nombre'], abiertos: ['api-pagos-muy-largo-nombre'], estado: 'te_necesita', te_necesita: 1, cuenta_cortada: 0, ultimo: { ts: 1796654400, que: 'pregunta', worker: 'api-pagos-muy-largo-nombre' } },
+    { tarea: '882', proyecto: 'nerv', workers: ['nerv-olimpo', 'rev-nerv-olimpo'], abiertos: ['nerv-olimpo'], estado: 'esperando_review', te_necesita: 0, cuenta_cortada: 0, ultimo: { ts: 1796654300, que: 'review', worker: 'rev-nerv-olimpo' } },
+    { tarea: '5010', proyecto: 'cerodots', workers: ['ios-limpia'], abiertos: [], estado: 'terminada', te_necesita: 0, cuenta_cortada: 0, ultimo: { ts: 1796640000, que: 'cerrado', worker: 'ios-limpia' } },
+  ],
+}
+
+const olimpoSession = async (
+  $: any,
+  on: any,
+  opts: {
+    env?: Record<string, string>
+    wsJson?: number
+    mapa?: (url: string) => { ok: boolean; status?: number; text: string } | undefined
+    tareas?: (url: string) => { ok: boolean; status?: number; text: string } | undefined
+    props?: any
+  } = {},
+) => {
+  mock.env(on, { HOME: '/h', ORQ_ROL: 'orquestador', ORQ_ESTADO_CMD: '/x/estado --json', ...(opts.env ?? {}) })
+  mock.store(on)
+  const clock = mock.clock(on)
+  const fetched: { url: string; method: string; body?: string }[] = []
+  const ran: string[][] = []
+  on('ui.open', async () => ({ value: { isPlaced: true } }))
+  on('ui.scroll', async () => ({}))
+  on('process.run', async (_$: any, e: any) => {
+    const argv: string[] = e.argv
+    ran.push(argv)
+    if (argv[0] === '/x/estado') return { value: { exitCode: 0, stdout: JSON.stringify(ORQ_JSON), stderr: '' } }
+    if (argv[0] === 'orq' && argv[1] === 'workspace') return { value: { exitCode: 0, stdout: JSON.stringify({ ws: opts.wsJson ?? 1 }), stderr: '' } }
+    if (argv[0] === 'orq' && argv[1] === 'olimpo') return { value: { exitCode: 0, stdout: 'Olimpo en http://127.0.0.1:7790\n', stderr: '' } }
+    if (argv[0] === 'orq' && argv[1] === 'enfocar') return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    return { value: { exitCode: 1, stdout: '', stderr: '' } }
+  })
+  on('http.fetch', async (_$: any, e: any) => {
+    const url = String(e.url || '')
+    const method = String(e.init?.method || 'GET')
+    const body = typeof e.init?.body === 'string' ? e.init.body : undefined
+    fetched.push({ url, method, body })
+    if (url.includes('/api/mapa')) {
+      const res = opts.mapa ? opts.mapa(url) : { ok: true, status: 200, text: JSON.stringify(OLIMPO_MAPA_SAMPLE) }
+      if (!res) throw new Error('ECONNREFUSED')
+      return { value: res }
+    }
+    if (url.includes('/api/tareas')) {
+      const res = opts.tareas ? opts.tareas(url) : { ok: true, status: 200, text: JSON.stringify(OLIMPO_TAREAS_SAMPLE) }
+      if (!res) throw new Error('ECONNREFUSED')
+      return { value: res }
+    }
+    if (url.includes('/api/enfocar')) return { value: { ok: true, status: 200, text: '{"ok":true}' } }
+    return { value: { ok: false, status: 404, text: '{"error":"no existe"}' } }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: opts.props ?? PANE_PROPS })
+  return { m, clock, fetched, ran }
+}
+
+test('OLIMPO puro: parsers, filtros de tareas y formatos', () => {
+  expect(olimpoWsNum(2)).toBe(2)
+  expect(olimpoWsNum('9')).toBe(9)
+  expect(olimpoWsNum('0')).toBeUndefined()
+  expect(olimpoWsNum('10')).toBeUndefined()
+  expect(olimpoWsNum('abc')).toBeUndefined()
+
+  expect(olimpoMapaParse('no es json')).toBeUndefined()
+  expect(olimpoMapaParse('{}')).toBeUndefined()
+  const m = olimpoMapaParse(JSON.stringify(OLIMPO_MAPA_SAMPLE))!
+  expect(m.ws).toBe(2)
+  expect(m.workers).toHaveLength(3)
+  expect(m.frentes).toHaveLength(2)
+  expect(m.cuelgan['nerv-olimpo']).toEqual(['rev-nerv-olimpo'])
+  expect(m.contextos[0].tokens).toBe(479847)
+
+  const t = olimpoTareasParse(JSON.stringify(OLIMPO_TAREAS_SAMPLE))!
+  expect(olimpoTareasCuentas(t.tareas)).toEqual({ en_curso: 2, te_necesita: 1, esperando_review: 1, terminadas: 1, todas: 3 })
+  expect(olimpoTareasFiltrar(t.tareas, 'en_curso').map((x) => x.tarea)).toEqual(['5091', '882'])
+  expect(olimpoTareasFiltrar(t.tareas, 'terminadas').map((x) => x.tarea)).toEqual(['5010'])
+  expect(olimpoTareasVacio({ tareas: [], en_curso: 0, fuera: 2, perfil: 'wibond' }, 'en_curso')).toContain('2 tareas en otros')
+  expect(olimpoTareasVacio(t, 'en_curso')).toBeNull()
+
+  expect(olimpoTokens(479847)).toBe('480k')
+  expect(olimpoTokens(1_250_000)).toBe('1.3M')
+  expect(olimpoHace(1000, 1030_000)).toBe('recién')
+  expect(olimpoHace(1000, 1240_000)).toBe('hace 4m')
+  expect(olimpoCosto(1.45, 1)).toBe('~$1.45')
+  expect(olimpoCosto(null, 2)).toBe('—')
+  expect(olimpoEstadoInfo('blocked').glyph).toBe('⚠')
+  expect(olimpoEstadoInfo('cuenta_cortada').label).toBe('sin cuenta')
+})
+
+test('OLIMPO en ORQ: respeta ORQ_WS, muestra frentes, proyectos, contexto, orden y tareas, y enfoca vía /api/enfocar', async ($, on) => {
+  const { m, fetched } = await olimpoSession($, on, { env: { ORQ_WS: '2' } })
+  expect((await m.find({ key: 'orqtab-olimpo' })).props.hotkey).toBe('3')
+  await m.press({ key: 'orqtab-olimpo' })
+  for (let i = 0; i < 40 && !((await m.find({ key: 'ol-f-nerv-olimpo' })) && (await m.find({ key: 'ol-tf-en_curso' }))); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(fetched.some((f) => f.url.endsWith('/api/mapa?perfil=todo&ws=2'))).toBe(true)
+  expect(fetched.some((f) => f.url.endsWith('/api/tareas?perfil=todo&ws=2'))).toBe(true)
+  const text = JSON.stringify(await m.drawn())
+  expect(text).toContain('OLIMPO · ws 2')
+  expect(text).toContain('TE NECESITA')
+  expect(text).toContain('FRENTES · 2')
+  expect(text).toContain('PROYECTOS · 2 act')
+  expect(text).toContain('rev-nerv-olimpo')
+  expect(text).toContain('480k tope')
+  expect(text).toContain('Llevar Olimpo al panel lateral de NERV')
+  expect(text).toContain('#5091')
+  expect(text).toContain('#882')
+  expect(text).not.toContain('#5010')
+  // Cambiar filtro de tareas a terminadas muestra #5010.
+  await m.press({ key: 'ol-tf-terminadas' })
+  expect(JSON.stringify(await m.drawn())).toContain('#5010')
+  // Desplegar proyectos quietos.
+  await m.press({ key: 'ol-quietos-toggle' })
+  expect(JSON.stringify(await m.drawn())).toContain('repo-quieto')
+  // Click en un worker manda POST /api/enfocar con el workspace actual.
+  await m.press({ key: 'ol-w-nerv-olimpo' })
+  expect(fetched.some((f) => f.method === 'POST' && f.url.endsWith('/api/enfocar') && f.body === JSON.stringify({ nombre: 'nerv-olimpo', ws: 2 }))).toBe(true)
+  // Cambiar perfil y workspace vuelve a pedir a Olimpo con los nuevos params.
+  await m.press({ key: 'ol-p-wibond' })
+  for (let i = 0; i < 40 && !fetched.some((f) => f.url.endsWith('/api/mapa?perfil=wibond&ws=2')); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(fetched.some((f) => f.url.endsWith('/api/mapa?perfil=wibond&ws=2'))).toBe(true)
+  await m.press({ key: 'ol-ws-3' })
+  for (let i = 0; i < 40 && !fetched.some((f) => f.url.endsWith('/api/mapa?perfil=wibond&ws=3')); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(fetched.some((f) => f.url.endsWith('/api/mapa?perfil=wibond&ws=3'))).toBe(true)
+})
+
+test('OLIMPO en ORQ: sin ORQ_WS lee el workspace desde orq workspace --json y /nerv olimpo abre directo', async ($, on) => {
+  const { m, fetched, ran } = await olimpoSession($, on, { wsJson: 3 })
+  await $.command.run({ command: 'nerv', args: 'olimpo' })
+  for (let i = 0; i < 40 && !fetched.some((f) => f.url.includes('ws=3')); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(ran.some((a) => a.join(' ') === 'orq workspace --json')).toBe(true)
+  expect(fetched.some((f) => f.url.endsWith('/api/mapa?perfil=todo&ws=3'))).toBe(true)
+  expect(await m.find({ key: 'ol-head' })).toBeDefined()
+})
+
+test('OLIMPO en ORQ: si el server está caído lo levanta con orq olimpo --sin-ventana y reintenta', async ($, on) => {
+  let intentos = 0
+  const { m, ran } = await olimpoSession($, on, {
+    env: { ORQ_WS: '2' },
+    mapa: () => (++intentos === 1 ? undefined : { ok: true, status: 200, text: JSON.stringify(OLIMPO_MAPA_SAMPLE) }),
+  })
+  await m.press({ key: 'orqtab-olimpo' })
+  for (let i = 0; i < 40 && !(await m.find({ key: 'ol-f-nerv-olimpo' })); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(ran.some((a) => a.join(' ') === 'orq olimpo --sin-ventana')).toBe(true)
+  expect(await m.find({ key: 'ol-f-nerv-olimpo' })).toBeDefined()
+})
+
+for (const [name, props, inner] of [
+  ['44 columnas', PANE_PROPS, 39],
+  ['40 columnas', { ...PANE_PROPS, bodyColumns: 40 }, 35],
+  ['angosto', { ...PANE_PROPS, bodyColumns: 34, placement: 'inline', scroll: { offset: 0, bodyRows: 17, contentRows: 40 } }, 30],
+] as [string, any, number][])
+  test(`OLIMPO en ORQ a ${name}: ninguna fila se pasa del ancho`, async ($, on) => {
+    const { m } = await olimpoSession($, on, { env: { ORQ_WS: '2' }, props })
+    await m.press({ key: 'orqtab-olimpo' })
+    for (let i = 0; i < 40 && !((await m.find({ key: 'ol-f-nerv-olimpo' })) && (await m.find({ key: 'ol-tf-en_curso' }))); i++) await new Promise((r) => setTimeout(r, 10))
+    const tree = await m.drawn()
+    expect(ytWidth(ytFind(tree, (k) => k === 'orqtabs')[0])).toBeLessThanOrEqual(inner + 4)
+    const filas = ytFind(tree, (k) => /^(ol-status-row|ol-ctx-.+|ol-need-h-.+|ol-f-h-.+|ol-w-row-.+|ol-th-.+)$/.test(k))
+    expect(filas.length).toBeGreaterThanOrEqual(8)
+    for (const r of filas) expect([String(r.key ?? r.props?.key), ytWidth(r) <= inner]).toEqual([String(r.key ?? r.props?.key), true])
+  })
+
+test('OLIMPO en ORQ más alto que el panel: scrollea con rueda manteniendo orqtabs fijas', async ($, on) => {
+  const { m } = await olimpoSession($, on, { env: { ORQ_WS: '2' }, props: { ...PANE_PROPS, scroll: { offset: 0, bodyRows: 22, contentRows: 22 } } })
+  await m.press({ key: 'orqtab-olimpo' })
+  for (let i = 0; i < 40 && !((await m.find({ key: 'ol-f-nerv-olimpo' })) && (await m.find({ key: 'ol-tf-en_curso' }))); i++) await new Promise((r) => setTimeout(r, 10))
+  const arriba = (await indicador(m))!
+  expect(arriba.desde).toBe(1)
+  expect(arriba.hasta).toBeLessThan(arriba.total)
+  expect(JSON.stringify(await m.find({ key: 'head' }))).toContain('orqtab-olimpo')
+  await rueda($, 500)
+  const abajo = (await indicador(m))!
+  expect(abajo.hasta).toBe(abajo.total)
 })
