@@ -996,6 +996,11 @@ function startFast($: any) {
       if (quiet || !paneOpen || away) return
       // La solapa MODELOS no se mueve: sólo se redibuja cuando cambia algo.
       if (orqView && orqSub === 'modelos') return
+      if (orqView && orqSub === 'olimpo') {
+        if (frame % 16 === 0) void refreshOlimpoMapa($)
+        if (frame % 40 === 0) void refreshOlimpoTareas($)
+        return
+      }
       if (orqView) {
         // Con la solapa ORQ a la vista no se dibuja nada de NERV: sólo el estado y, si hay algo animándose, el redibujo.
         if (frame % 8 === 0) void refreshOrq($)
@@ -1350,7 +1355,7 @@ async function probeOrq($: any) {
   $.ui.invalidate('ui.render')
 }
 
-function setOrqView($: any, next: boolean, sub: 'flujo' | 'modelos' = 'flujo') {
+function setOrqView($: any, next: boolean, sub: 'flujo' | 'modelos' | 'olimpo' = 'flujo') {
   orqView = orqOn && next
   orqSub = sub
   if (orqView && sub === 'flujo') void refreshOrq($)
@@ -1360,6 +1365,7 @@ function setOrqView($: any, next: boolean, sub: 'flujo' | 'modelos' = 'flujo') {
     void refreshOrqPerfiles($)
     void refreshModels($)
   }
+  if (orqView && sub === 'olimpo') void refreshOlimpo($)
   $.ui.invalidate('ui.render')
 }
 
@@ -1480,7 +1486,7 @@ export const orqMdlError = (r?: { exitCode?: number; stderr?: string; stdout?: s
   return `✗ error de orq (código ${r?.exitCode ?? '?'})${msg ? ': ' + msg : ''}`
 }
 
-let orqSub: 'flujo' | 'modelos' = 'flujo'
+let orqSub: 'flujo' | 'modelos' | 'olimpo' = 'flujo'
 let om: OrqModelos | undefined
 let omErr = ''
 let omBusy = false
@@ -1904,6 +1910,794 @@ function drawOrqModelos($: any, e: any, h: any) {
   return out
 }
 
+// ── Solapa OLIMPO del orquestador: mismos endpoints (/api/mapa, /api/tareas, /api/enfocar) que Olimpo web ──
+// Lee del server local de Olimpo (127.0.0.1:7790 por defecto, o OLIMPO_PUERTO). Si no está levantado al entrar,
+// lo arranca una sola vez con `orq olimpo --sin-ventana` (que se apaga solo tras 3 min de inactividad).
+export const OLIMPO_PERFILES = ['todo', 'wibond', 'teco', 'personal'] as const
+export type OlimpoPerfil = (typeof OLIMPO_PERFILES)[number]
+export const OLIMPO_TAREA_FILTROS = ['en_curso', 'te_necesita', 'esperando_review', 'terminadas', 'todas'] as const
+export type OlimpoTareaFiltro = (typeof OLIMPO_TAREA_FILTROS)[number]
+
+export type OlimpoWorker = {
+  nombre: string
+  tipo: string
+  estado: string
+  proyecto: string
+  modelo: string
+  esfuerzo: string
+  tiempo: string
+  actividad: string
+  te_necesita: string
+  corte?: { motivo?: string; cuenta?: string }
+  padre?: string
+  padre_cerrado?: boolean
+  revisa?: string
+  dueno?: string
+}
+export type OlimpoProyecto = { id: string; nombre: string; sigla: string; workers: string[]; ultima: string | null }
+export type OlimpoFrente = {
+  nombre: string
+  lider: boolean
+  proyecto: string
+  principal: string
+  workers: string[]
+  trabajando: number
+  te_necesitan: number
+  estado: 'te_necesita' | 'trabajando' | 'listo'
+  espera: { de: string; worker?: string; texto: string } | null
+  ultimo: { texto: string; cuando: string | null; fuente: string } | null
+}
+export type OlimpoContexto = { sesion: string; etiqueta: string; tokens: number; nivel: string; propia: boolean }
+export type OlimpoWs = { numero: number; nombre: string | null; color: string | null; abiertos: number; llama: boolean }
+export type OlimpoPedido = { texto: string; desde: string; fuente: string; sesion: string; en_curso: boolean }
+export type OlimpoTopes = { sesion: number; ws: { abiertos: number; tope: number }; pc: { abiertos: number; tope: number }; sin_contar: string[] }
+export type OlimpoMapa = {
+  ws: number
+  perfil: OlimpoPerfil
+  orquestador: string
+  orquestador_etiqueta: string
+  workers: OlimpoWorker[]
+  proyectos: OlimpoProyecto[]
+  cuelgan: Record<string, string[]>
+  hijos: Record<string, string[]>
+  frentes: OlimpoFrente[]
+  contextos: OlimpoContexto[]
+  workspaces: OlimpoWs[]
+  pedido: OlimpoPedido | null
+  costo_hoy: number | null
+  sin_costo_hoy: number
+  abiertos: { total: number; fuera_de_perfil: number; sin_respuesta: string[] }
+  topes: OlimpoTopes | null
+}
+export type OlimpoTarea = {
+  tarea: string
+  proyecto: string
+  workers: string[]
+  abiertos: string[]
+  estado: string
+  te_necesita: number
+  cuenta_cortada: number
+  ultimo: { ts: number; que: string; worker: string } | null
+}
+export type OlimpoTareas = { tareas: OlimpoTarea[]; en_curso: number; fuera: number; perfil: string }
+
+export const olimpoWsNum = (v: unknown): number | undefined => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^[1-9]$/.test(v.trim()) ? Number(v.trim()) : NaN
+  return Number.isInteger(n) && n >= 1 && n <= 9 ? n : undefined
+}
+
+const olStr = (v: any) => (typeof v === 'string' ? v : '')
+const olStrs = (v: any): string[] => (Array.isArray(v) ? v.filter((x: any) => typeof x === 'string' && x) : [])
+const olMapStrs = (v: any): Record<string, string[]> => {
+  const out: Record<string, string[]> = {}
+  if (!v || typeof v !== 'object') return out
+  for (const [k, xs] of Object.entries(v as Record<string, any>)) {
+    const arr = olStrs(xs)
+    if (k && arr.length) out[k] = arr
+  }
+  return out
+}
+
+export const olimpoMapaParse = (raw: string): OlimpoMapa | undefined => {
+  let j: any
+  try {
+    j = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!j || typeof j !== 'object' || !j.estado || typeof j.estado !== 'object') return undefined
+  const perfil: OlimpoPerfil = OLIMPO_PERFILES.includes(j.perfil) ? j.perfil : 'todo'
+  const ws = olimpoWsNum(j.ws) ?? 1
+  const workers: OlimpoWorker[] = (Array.isArray(j.estado.workers) ? j.estado.workers : [])
+    .filter((w: any) => w && typeof w.nombre === 'string' && w.nombre)
+    .map((w: any) => ({
+      nombre: w.nombre,
+      tipo: olStr(w.tipo),
+      estado: olStr(w.estado) || 'unknown',
+      proyecto: olStr(w.proyecto),
+      modelo: olStr(w.modelo),
+      esfuerzo: olStr(w.esfuerzo),
+      tiempo: olStr(w.tiempo),
+      actividad: olStr(w.actividad),
+      te_necesita: olStr(w.te_necesita),
+      ...(w.corte && typeof w.corte === 'object' ? { corte: { motivo: olStr(w.corte.motivo) || undefined, cuenta: olStr(w.corte.cuenta) || undefined } } : {}),
+      ...(olStr(w.padre) ? { padre: olStr(w.padre) } : {}),
+      ...(w.padre_cerrado === true ? { padre_cerrado: true } : {}),
+      ...(olStr(w.revisa) ? { revisa: olStr(w.revisa) } : {}),
+      ...(olStr(w.dueno) ? { dueno: olStr(w.dueno) } : {}),
+    }))
+  const proyectos: OlimpoProyecto[] = (Array.isArray(j.proyectos) ? j.proyectos : [])
+    .filter((p: any) => p && typeof p.nombre === 'string' && p.nombre)
+    .map((p: any) => ({
+      id: olStr(p.id) || p.nombre,
+      nombre: p.nombre,
+      sigla: olStr(p.sigla) || p.nombre.slice(0, 2),
+      workers: olStrs(p.workers),
+      ultima: typeof p.ultima === 'string' && p.ultima ? p.ultima : null,
+    }))
+  const frentes: OlimpoFrente[] = (Array.isArray(j.frentes) ? j.frentes : [])
+    .filter((f: any) => f && typeof f.nombre === 'string' && f.nombre)
+    .map((f: any) => ({
+      nombre: f.nombre,
+      lider: f.lider === true,
+      proyecto: olStr(f.proyecto),
+      principal: olStr(f.principal) || f.nombre,
+      workers: olStrs(f.workers),
+      trabajando: typeof f.trabajando === 'number' ? f.trabajando : 0,
+      te_necesitan: typeof f.te_necesitan === 'number' ? f.te_necesitan : 0,
+      estado: f.estado === 'te_necesita' || f.estado === 'trabajando' || f.estado === 'listo' ? f.estado : 'trabajando',
+      espera:
+        f.espera && typeof f.espera === 'object' && olStr(f.espera.texto)
+          ? { de: olStr(f.espera.de), ...(olStr(f.espera.worker) ? { worker: olStr(f.espera.worker) } : {}), texto: olStr(f.espera.texto) }
+          : null,
+      ultimo:
+        f.ultimo && typeof f.ultimo === 'object' && olStr(f.ultimo.texto)
+          ? { texto: olStr(f.ultimo.texto), cuando: typeof f.ultimo.cuando === 'string' ? f.ultimo.cuando : null, fuente: olStr(f.ultimo.fuente) }
+          : null,
+    }))
+  const contextos: OlimpoContexto[] = (Array.isArray(j.contextos) ? j.contextos : [])
+    .filter((c: any) => c && typeof c.tokens === 'number' && c.tokens > 0)
+    .map((c: any) => ({
+      sesion: olStr(c.sesion),
+      etiqueta: olStr(c.etiqueta) || (olStr(c.sesion) ? `sesión ${olStr(c.sesion).slice(0, 8)}` : 'orq'),
+      tokens: c.tokens,
+      nivel: olStr(c.nivel),
+      propia: c.propia === true,
+    }))
+  const workspaces: OlimpoWs[] = (Array.isArray(j.workspaces) ? j.workspaces : [])
+    .filter((x: any) => x && olimpoWsNum(x.numero) !== undefined)
+    .map((x: any) => ({
+      numero: olimpoWsNum(x.numero)!,
+      nombre: typeof x.nombre === 'string' && x.nombre ? x.nombre : null,
+      color: typeof x.color === 'string' && x.color ? x.color : null,
+      abiertos: typeof x.abiertos === 'number' ? x.abiertos : 0,
+      llama: x.llama === true,
+    }))
+  const pedido: OlimpoPedido | null =
+    j.pedido && typeof j.pedido === 'object' && olStr(j.pedido.texto)
+      ? { texto: olStr(j.pedido.texto), desde: olStr(j.pedido.desde), fuente: olStr(j.pedido.fuente), sesion: olStr(j.pedido.sesion), en_curso: j.pedido.en_curso === true }
+      : null
+  const topes: OlimpoTopes | null =
+    j.topes && typeof j.topes === 'object' && j.topes.ws && j.topes.pc
+      ? {
+          sesion: typeof j.topes.sesion === 'number' ? j.topes.sesion : 0,
+          ws: { abiertos: Number(j.topes.ws.abiertos) || 0, tope: Number(j.topes.ws.tope) || 0 },
+          pc: { abiertos: Number(j.topes.pc.abiertos) || 0, tope: Number(j.topes.pc.tope) || 0 },
+          sin_contar: olStrs(j.topes.sin_contar),
+        }
+      : null
+  return {
+    ws,
+    perfil,
+    orquestador: olStr(j.orquestador) || olStr(j.estado.orquestador) || 'cerrado',
+    orquestador_etiqueta: olStr(j.orquestador_etiqueta) || (ws === 1 ? 'orquestador' : `orquestador · ws ${ws}`),
+    workers,
+    proyectos,
+    cuelgan: olMapStrs(j.cuelgan),
+    hijos: olMapStrs(j.hijos),
+    frentes,
+    contextos,
+    workspaces,
+    pedido,
+    costo_hoy: typeof j.costo_hoy === 'number' && Number.isFinite(j.costo_hoy) ? j.costo_hoy : null,
+    sin_costo_hoy: typeof j.sin_costo_hoy === 'number' ? j.sin_costo_hoy : 0,
+    abiertos: {
+      total: Number(j.abiertos?.total) || 0,
+      fuera_de_perfil: Number(j.abiertos?.fuera_de_perfil) || 0,
+      sin_respuesta: olStrs(j.abiertos?.sin_respuesta),
+    },
+    topes,
+  }
+}
+
+export const olimpoTareasParse = (raw: string): OlimpoTareas | undefined => {
+  let j: any
+  try {
+    j = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!j || typeof j !== 'object' || !Array.isArray(j.tareas)) return undefined
+  const tareas: OlimpoTarea[] = j.tareas
+    .filter((t: any) => t && typeof t.tarea === 'string' && t.tarea)
+    .map((t: any) => ({
+      tarea: t.tarea,
+      proyecto: olStr(t.proyecto),
+      workers: olStrs(t.workers),
+      abiertos: olStrs(t.abiertos),
+      estado: olStr(t.estado) || 'terminada',
+      te_necesita: Number(t.te_necesita) || 0,
+      cuenta_cortada: Number(t.cuenta_cortada) || 0,
+      ultimo:
+        t.ultimo && typeof t.ultimo === 'object'
+          ? { ts: Number(t.ultimo.ts) || 0, que: olStr(t.ultimo.que), worker: olStr(t.ultimo.worker) }
+          : null,
+    }))
+  return {
+    tareas,
+    en_curso: Number.isInteger(j.en_curso) ? j.en_curso : tareas.filter((t) => t.estado !== 'terminada').length,
+    fuera: Number(j.fuera) || 0,
+    perfil: olStr(j.perfil) || 'todo',
+  }
+}
+
+const olTareaNecesita = (t: OlimpoTarea) => t.estado === 'te_necesita' || t.te_necesita > 0 || t.cuenta_cortada > 0
+
+export const olimpoTareasFiltrar = (tareas: readonly OlimpoTarea[], filtro: OlimpoTareaFiltro): OlimpoTarea[] => {
+  if (filtro === 'en_curso') return tareas.filter((t) => t.estado !== 'terminada')
+  if (filtro === 'te_necesita') return tareas.filter(olTareaNecesita)
+  if (filtro === 'esperando_review') return tareas.filter((t) => t.estado === 'esperando_review')
+  if (filtro === 'terminadas') return tareas.filter((t) => t.estado === 'terminada')
+  return [...tareas]
+}
+
+export const olimpoTareasCuentas = (tareas: readonly OlimpoTarea[]): Record<OlimpoTareaFiltro, number> => ({
+  en_curso: tareas.filter((t) => t.estado !== 'terminada').length,
+  te_necesita: tareas.filter(olTareaNecesita).length,
+  esperando_review: tareas.filter((t) => t.estado === 'esperando_review').length,
+  terminadas: tareas.filter((t) => t.estado === 'terminada').length,
+  todas: tareas.length,
+})
+
+const olPlural = (n: number, uno: string, varios: string) => `${n} ${n === 1 ? uno : varios}`
+
+export const olimpoTareasVacio = (d: OlimpoTareas, filtro: OlimpoTareaFiltro): string | null => {
+  if (!d.tareas.length)
+    return d.fuera > 0 ? `ninguna en este perfil (${olPlural(d.fuera, 'tarea', 'tareas')} en otros)` : 'sin tareas en los últimos 2 días'
+  if (olimpoTareasFiltrar(d.tareas, filtro).length) return null
+  const c = olimpoTareasCuentas(d.tareas)
+  if (filtro === 'en_curso') return `nada en curso · ${olPlural(c.terminadas, 'terminada', 'terminadas')}`
+  if (filtro === 'te_necesita') return `ninguna te necesita · ${c.en_curso} en curso`
+  if (filtro === 'esperando_review') return `ninguna esperando review · ${c.en_curso} en curso`
+  if (filtro === 'terminadas') return 'ninguna terminada en los últimos 2 días'
+  return null
+}
+
+export const olimpoTokens = (n: number): string =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(Math.max(0, Math.round(n)))
+
+export const olimpoHace = (ts: number, ahoraMs = Date.now()): string => {
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const seg = Math.max(0, ahoraMs / 1000 - ts)
+  if (seg < 60) return 'recién'
+  if (seg < 3600) return `hace ${Math.floor(seg / 60)}m`
+  if (seg < 86400) return `hace ${Math.floor(seg / 3600)}h`
+  return `hace ${Math.floor(seg / 86400)}d`
+}
+
+export const olimpoCosto = (costo: number | null, sinCosto: number): string => {
+  if (costo === null) return '—'
+  const fmt = costo === 0 ? '$0' : `$${costo.toFixed(2)}`
+  return sinCosto > 0 ? `~${fmt}` : fmt
+}
+
+export const olimpoEstadoInfo = (estado: string): { glyph: string; label: string; kind: 'work' | 'bad' | 'ok' | 'dim' } => {
+  if (estado === 'blocked') return { glyph: '⚠', label: 'te necesita', kind: 'bad' }
+  if (estado === 'cuenta_cortada') return { glyph: '⚠', label: 'sin cuenta', kind: 'bad' }
+  if (estado === 'working') return { glyph: '●', label: 'trabajando', kind: 'work' }
+  if (estado === 'done') return { glyph: '✓', label: 'listo', kind: 'ok' }
+  if (estado === 'idle') return { glyph: '○', label: 'escuchando', kind: 'dim' }
+  if (estado === 'cerrado') return { glyph: '○', label: 'cerrado', kind: 'dim' }
+  return { glyph: '◌', label: estado || 'desconocido', kind: 'dim' }
+}
+
+const OLIMPO_CORTE_LABEL: Record<string, string> = {
+  sin_saldo: 'sin saldo',
+  limite: 'límite de uso',
+}
+const OLIMPO_TAREA_FILTRO_LABEL: Record<OlimpoTareaFiltro, string> = {
+  en_curso: 'en curso',
+  te_necesita: 'necesita',
+  esperando_review: 'review',
+  terminadas: 'hechas',
+  todas: 'todas',
+}
+const OLIMPO_TAREA_ESTADO: Record<string, { label: string; kind: 'work' | 'bad' | 'ok' | 'cyan' | 'dim' }> = {
+  trabajando: { label: 'trabajando', kind: 'work' },
+  te_necesita: { label: 'te necesita', kind: 'bad' },
+  esperando_review: { label: 'review', kind: 'cyan' },
+  lista: { label: 'lista', kind: 'ok' },
+  terminada: { label: 'terminada', kind: 'dim' },
+}
+
+let olimpoUrl = 'http://127.0.0.1:7790'
+let olimpoSessionWs = 1
+let olimpoWs = 1
+let olimpoWsResolved = false
+let olimpoPerfil: OlimpoPerfil = 'todo'
+let olimpoTareaFiltro: OlimpoTareaFiltro = 'en_curso'
+let olimpoVerQuietos = false
+let olimpoMapa: OlimpoMapa | undefined
+let olimpoMapaRaw = ''
+let olimpoTareas: OlimpoTareas | undefined
+let olimpoTareasRaw = ''
+let olimpoErr = ''
+let olimpoTareasErr = ''
+let olimpoNota = ''
+let olimpoBooted = false
+let olimpoMapaBusy = false
+let olimpoTareasBusy = false
+
+async function resolveOlimpoWs($: any) {
+  if (olimpoWsResolved) return
+  olimpoWsResolved = true
+  const r = await $.process.run(['orq', 'workspace', '--json'], { timeoutMs: 3000 }).catch(() => undefined)
+  if (r?.exitCode === 0) {
+    try {
+      const n = olimpoWsNum(JSON.parse(String(r.stdout))?.ws)
+      if (n) {
+        olimpoSessionWs = n
+        olimpoWs = n
+      }
+    } catch {}
+  }
+}
+
+async function olimpoGet($: any, path: string): Promise<{ ok: boolean; status?: number; text: string } | undefined> {
+  const r = await $.http.fetch(`${olimpoUrl}${path}`).catch(() => undefined)
+  if (!r) return undefined
+  return { ok: !!r.ok, status: r.status, text: String(r.text ?? '') }
+}
+
+async function refreshOlimpoMapa($: any, force = false) {
+  if (olimpoMapaBusy) return
+  olimpoMapaBusy = true
+  try {
+    await resolveOlimpoWs($)
+    const q = `/api/mapa?perfil=${encodeURIComponent(olimpoPerfil)}&ws=${olimpoWs}`
+    let r = await olimpoGet($, q)
+    if (!r && !olimpoBooted) {
+      olimpoBooted = true
+      olimpoErr = 'levantando Olimpo…'
+      $.ui.invalidate('ui.render')
+      const boot = await $.process.run(['orq', 'olimpo', '--sin-ventana'], { timeoutMs: 8000 }).catch(() => undefined)
+      if (boot?.exitCode === 0) r = await olimpoGet($, q)
+    }
+    if (!r) {
+      const msg = 'Olimpo no responde en ' + olimpoUrl
+      if (olimpoErr !== msg) {
+        olimpoErr = msg
+        $.ui.invalidate('ui.render')
+      }
+      return
+    }
+    if (!r.ok) {
+      let msg = `Olimpo devolvió ${r.status ?? '?'}`
+      try {
+        const e = JSON.parse(r.text)?.error
+        if (typeof e === 'string' && e) msg = e
+      } catch {}
+      if (olimpoErr !== msg) {
+        olimpoErr = msg
+        $.ui.invalidate('ui.render')
+      }
+      return
+    }
+    if (!force && r.text === olimpoMapaRaw && !olimpoErr) return
+    const parsed = olimpoMapaParse(r.text)
+    if (!parsed) {
+      olimpoErr = 'respuesta inválida de Olimpo'
+      $.ui.invalidate('ui.render')
+      return
+    }
+    olimpoMapaRaw = r.text
+    olimpoMapa = parsed
+    olimpoErr = ''
+    $.ui.invalidate('ui.render')
+  } finally {
+    olimpoMapaBusy = false
+  }
+}
+
+async function refreshOlimpoTareas($: any, force = false) {
+  if (olimpoTareasBusy) return
+  olimpoTareasBusy = true
+  try {
+    await resolveOlimpoWs($)
+    const r = await olimpoGet($, `/api/tareas?perfil=${encodeURIComponent(olimpoPerfil)}&ws=${olimpoWs}`)
+    if (!r || !r.ok) {
+      const msg = r ? `tareas devolvió ${r.status ?? '?'}` : 'sin conexión con tareas'
+      if (olimpoTareasErr !== msg) {
+        olimpoTareasErr = msg
+        $.ui.invalidate('ui.render')
+      }
+      return
+    }
+    if (!force && r.text === olimpoTareasRaw && !olimpoTareasErr) return
+    const parsed = olimpoTareasParse(r.text)
+    if (!parsed) return
+    olimpoTareasRaw = r.text
+    olimpoTareas = parsed
+    olimpoTareasErr = ''
+    $.ui.invalidate('ui.render')
+  } finally {
+    olimpoTareasBusy = false
+  }
+}
+
+async function refreshOlimpo($: any, force = false) {
+  await refreshOlimpoMapa($, force)
+  await refreshOlimpoTareas($, force)
+}
+
+async function olimpoEnfocar($: any, nombre: string) {
+  olimpoNota = ''
+  const r = await $.http
+    .fetch(`${olimpoUrl}/api/enfocar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nombre, ws: olimpoWs }),
+    })
+    .catch(() => undefined)
+  if (r?.ok) return
+  const fb = await $.process.run(['orq', 'enfocar', nombre], { timeoutMs: 5000 }).catch(() => undefined)
+  if (fb?.exitCode !== 0) {
+    olimpoNota = `✗ no pude enfocar ${nombre}`
+    $.ui.invalidate('ui.render')
+  }
+}
+
+function drawOrqOlimpo($: any, e: any, h: any) {
+  const { Box, Button } = $.ui.resolve(e)
+  const { t, span, card, chip, w } = h
+  const out: any[] = []
+  const toneOf = (k: 'work' | 'bad' | 'ok' | 'cyan' | 'dim') => (k === 'work' ? C.amber : k === 'bad' ? C.red : k === 'ok' ? ORQ_GREEN : k === 'cyan' ? C.cyan : C.dim)
+  const retry = () => {
+    olimpoBooted = false
+    olimpoErr = ''
+    olimpoNota = ''
+    void refreshOlimpo($, true)
+  }
+
+  if (!olimpoMapa) {
+    const rows: any[] = [t([span(olimpoErr ? '✗ ' + olimpoErr : 'leyendo Olimpo…', olimpoErr ? C.red : C.muted)], undefined, { wrap: 'wrap' })]
+    if (olimpoErr) rows.push(Box({ key: 'ol-retry-row', marginTop: 1, flexDirection: 'row', children: [chip('ol-retry', '↻ reintentar', true, C.tabBg, retry)] }))
+    out.push(card('ol-head', clip(`◈ OLIMPO · ws ${olimpoWs}`, w - 3), C.purple, rows))
+    return out
+  }
+
+  const m = olimpoMapa
+  const byName = new Map<string, OlimpoWorker>(m.workers.map((wk) => [wk.nombre, wk]))
+  const orqInfo = olimpoEstadoInfo(m.orquestador)
+  const headRows: any[] = []
+
+  // Fila 1: estado del orquestador + costo de hoy.
+  const costoTxt = `hoy ${olimpoCosto(m.costo_hoy, m.sin_costo_hoy)}`
+  const leftMax = Math.max(8, w - cellWidth(costoTxt) - 2)
+  headRows.push(
+    Box({
+      key: 'ol-status-row',
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      children: [
+        t([span(`${orqInfo.glyph} ${clip(orqInfo.label, leftMax - 2)}`, toneOf(orqInfo.kind), { bold: orqInfo.kind === 'bad' || orqInfo.kind === 'work' })]),
+        t([span(costoTxt, C.dim)]),
+      ],
+    }),
+  )
+
+  // Fila 2: contadores y topes (ws y pc).
+  const nWork = m.workers.filter((wk) => wk.estado === 'working').length
+  const nNeed = m.workers.filter((wk) => wk.estado === 'blocked' || wk.estado === 'cuenta_cortada').length
+  const statsParts: string[] = [`${m.workers.length}w`]
+  if (nWork) statsParts.push(`${nWork} act`)
+  if (nNeed) statsParts.push(`${nNeed} ⚠`)
+  if (m.topes) statsParts.push(`ws ${m.topes.ws.abiertos}/${m.topes.ws.tope} · pc ${m.topes.pc.abiertos}/${m.topes.pc.tope}`)
+  headRows.push(t([span(clip(statsParts.join(' · '), w), C.muted)]))
+
+  // Avisos de perfil / lados mudos / error de red / nota de foco.
+  if (m.abiertos.fuera_de_perfil > 0) headRows.push(t([span(`+${m.abiertos.fuera_de_perfil} en otros perfiles`, C.amber)], undefined, { wrap: 'wrap' }))
+  const mudos = [...new Set([...m.abiertos.sin_respuesta, ...(m.topes?.sin_contar ?? [])])]
+  if (mudos.length) headRows.push(t([span(`⚠ sin respuesta: ${mudos.join(', ')}`, C.amber)], undefined, { wrap: 'wrap' }))
+  if (olimpoErr)
+    headRows.push(
+      Box({
+        key: 'ol-err-row',
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        children: [t([span(clip('✗ ' + olimpoErr, w - 12), C.red)]), chip('ol-retry', '↻', true, C.tabBg, retry)],
+      }),
+    )
+  if (olimpoNota) headRows.push(t([span(olimpoNota, C.red)], undefined, { wrap: 'wrap' }))
+
+  // Selector de perfil (wibond / teco / personal / todo).
+  const pickPerfil = (p: OlimpoPerfil) => () => {
+    if (olimpoPerfil === p) return
+    olimpoPerfil = p
+    olimpoMapaRaw = ''
+    olimpoTareasRaw = ''
+    $.ui.invalidate('ui.render')
+    void refreshOlimpo($, true)
+  }
+  headRows.push(
+    Box({
+      key: 'ol-perfiles',
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      columnGap: 1,
+      children: OLIMPO_PERFILES.map((p) => chip('ol-p-' + p, (olimpoPerfil === p ? '◆ ' : '') + p, olimpoPerfil === p, C.tabBg, pickPerfil(p))),
+    }),
+  )
+
+  // Selector de workspace (si hay más de uno).
+  if (m.workspaces.length > 1) {
+    const pickWs = (n: number) => () => {
+      if (olimpoWs === n) return
+      olimpoWs = n
+      olimpoMapaRaw = ''
+      olimpoTareasRaw = ''
+      $.ui.invalidate('ui.render')
+      void refreshOlimpo($, true)
+    }
+    headRows.push(
+      Box({
+        key: 'ol-ws-tabs',
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        columnGap: 1,
+        children: m.workspaces.map((ws) => {
+          const on = ws.numero === olimpoWs
+          const lbl = `${ws.llama ? '⚠ ' : ''}${ws.nombre ? clip(ws.nombre, 8) : `ws${ws.numero}`}${ws.abiertos ? `·${ws.abiertos}` : ''}`
+          return chip('ol-ws-' + ws.numero, (on ? '◆ ' : '') + lbl, on, ws.llama ? C.red : C.tabBg, pickWs(ws.numero))
+        }),
+      }),
+    )
+  }
+
+  // Contexto de orquestadores abiertos.
+  if (m.contextos.length) {
+    headRows.push(t([span('CONTEXTO ORQ', C.cyan, { bold: true })]))
+    for (const c of m.contextos) {
+      const col = c.nivel === 'tope' ? C.red : c.nivel === 'alto' ? C.amber : c.nivel === 'aviso' ? C.cyan : C.muted
+      const right = `${olimpoTokens(c.tokens)}${c.nivel ? ' ' + c.nivel : ''}`
+      const left = `${c.etiqueta}${c.propia ? ' ★' : ''}`
+      headRows.push(
+        Box({
+          key: 'ol-ctx-' + (c.sesion || c.etiqueta),
+          flexDirection: 'row',
+          justifyContent: 'space-between',
+          children: [t([span(clip(left, Math.max(6, w - cellWidth(right) - 2)), c.propia ? C.text : C.dim)]), t([span(right, col, { bold: c.nivel === 'tope' || c.nivel === 'alto' })])],
+        }),
+      )
+    }
+  }
+
+  // Última orden.
+  if (m.pedido) {
+    const meta = [m.pedido.desde.slice(11, 16) || m.pedido.desde, m.pedido.sesion].filter(Boolean).join(' · ')
+    headRows.push(t([span('ÚLTIMA ORDEN', C.cyan, { bold: true }), ...(meta ? [span(' · ' + clip(meta, Math.max(4, w - 15)), C.dim)] : [])]))
+    headRows.push(t([span('» ' + clip(m.pedido.texto, 140), C.text)], undefined, { wrap: 'wrap' }))
+  }
+
+  const wsBadge = m.ws === olimpoSessionWs ? `ws ${m.ws}` : `ws ${m.ws} (tuyo: ${olimpoSessionWs})`
+  out.push(card('ol-head', clip(`◈ OLIMPO · ${wsBadge}`, w - 3), C.purple, headRows))
+
+  // Tarjeta TE NECESITA (solo cuando hay workers bloqueados o con cuenta cortada).
+  const llaman = m.workers.filter((wk) => wk.estado === 'blocked' || wk.estado === 'cuenta_cortada')
+  if (llaman.length) {
+    const needRows: any[] = []
+    for (const wk of llaman) {
+      const motivo =
+        wk.estado === 'cuenta_cortada'
+          ? `cuenta cortada${wk.corte?.cuenta ? ` (${wk.corte.cuenta}/)` : ''}${wk.corte?.motivo ? ' · ' + (OLIMPO_CORTE_LABEL[wk.corte.motivo] || wk.corte.motivo) : ''}`
+          : wk.te_necesita || wk.actividad || 'esperando respuesta'
+      const maxN = Math.max(6, w - cellWidth(wk.tiempo) - 4)
+      needRows.push(
+        Box({
+          key: 'ol-need-' + wk.nombre,
+          flexDirection: 'column',
+          children: [
+            Box({
+              key: 'ol-need-h-' + wk.nombre,
+              flexDirection: 'row',
+              justifyContent: 'space-between',
+              children: [
+                Button({ key: 'ol-need-go-' + wk.nombre, label: `⚠ ${clip(wk.nombre, maxN)}`, plain: true, onPress: () => void olimpoEnfocar($, wk.nombre) }),
+                ...(wk.tiempo ? [t([span(wk.tiempo, C.dim)])] : []),
+              ],
+            }),
+            t([span('  ' + clip(motivo, 120), C.red)], undefined, { wrap: 'wrap' }),
+          ],
+        }),
+      )
+    }
+    out.push(card('ol-necesita', clip(`⚠ TE NECESITA · ${llaman.length}`, w - 3), C.red, needRows))
+  }
+
+  // Tarjeta FRENTES.
+  const frentesRows: any[] = []
+  if (!m.frentes.length) {
+    frentesRows.push(t([span(`sin frentes abiertos en ws ${m.ws}`, C.dim)], undefined, { wrap: 'wrap' }))
+  } else {
+    for (const f of m.frentes) {
+      const kind = f.estado === 'te_necesita' ? 'bad' : f.estado === 'trabajando' ? 'work' : 'ok'
+      const glyph = f.estado === 'te_necesita' ? '⚠' : f.estado === 'trabajando' ? '●' : '✓'
+      const target = f.espera?.worker || f.principal
+      const extra = [f.proyecto, f.workers.length > 1 ? `${f.workers.length}w` : ''].filter(Boolean).join(' · ')
+      const right = clip(extra, Math.max(4, Math.floor(w * 0.42)))
+      const leftW = Math.max(6, w - cellWidth(right) - (right ? 2 : 0))
+      const pref = `${glyph} ${f.lider ? '★ ' : ''}`
+      frentesRows.push(
+        Box({
+          key: 'ol-f-row-' + f.nombre,
+          flexDirection: 'column',
+          children: [
+            Box({
+              key: 'ol-f-h-' + f.nombre,
+              flexDirection: 'row',
+              justifyContent: 'space-between',
+              children: [
+                Button({ key: 'ol-f-' + f.nombre, label: pref + clip(f.nombre, Math.max(4, leftW - cellWidth(pref))), plain: true, onPress: () => void olimpoEnfocar($, target) }),
+                ...(right ? [t([span(right, C.dim)])] : []),
+              ],
+            }),
+            ...(f.espera ? [t([span('  → ' + clip(f.espera.texto, 120), f.espera.de === 'gon' ? C.red : C.cyan)], undefined, { wrap: 'wrap' })] : []),
+            ...(f.ultimo ? [t([span('  ┄ ' + clip(f.ultimo.texto, 120), C.dim)], undefined, { wrap: 'wrap' })] : []),
+          ],
+        }),
+      )
+    }
+  }
+  out.push(card('ol-frentes', clip(`◈ FRENTES · ${m.frentes.length}`, w - 3), m.frentes.some((f) => f.estado === 'te_necesita') ? C.amber : C.purple, frentesRows))
+
+  // Tarjeta PROYECTOS y workers abiertos (con reviews colgados e hijos).
+  const activos = m.proyectos.filter((p) => p.workers.length > 0)
+  const quietos = m.proyectos.filter((p) => p.workers.length === 0)
+  const proyRows: any[] = []
+  const drawWorker = (nombre: string, indent: number, tag = ''): any[] => {
+    const wk = byName.get(nombre)
+    if (!wk) return []
+    const st = olimpoEstadoInfo(wk.estado)
+    const pref = ' '.repeat(indent) + (tag ? `↳ ${tag} ` : '') + st.glyph + ' '
+    const tStr = wk.tiempo
+    const maxName = Math.max(5, w - cellWidth(pref) - cellWidth(tStr) - (tStr ? 1 : 0))
+    const modeloCorto = wk.modelo ? mdlSplit(wk.modelo).name : ''
+    const det = [wk.tipo, modeloCorto].filter(Boolean).join(' · ')
+    const items: any[] = [
+      Box({
+        key: 'ol-w-row-' + wk.nombre,
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        children: [
+          Button({ key: 'ol-w-' + wk.nombre, label: pref + clip(wk.nombre, maxName), plain: true, onPress: () => void olimpoEnfocar($, wk.nombre) }),
+          ...(tStr ? [t([span(tStr, C.dim)])] : []),
+        ],
+      }),
+    ]
+    if (det && indent === 0) items.push(t([span('  ' + clip(det, w - 2), C.dim)]))
+    for (const rev of m.cuelgan[wk.nombre] ?? []) items.push(...drawWorker(rev, indent + 2, 'rev'))
+    for (const hijo of m.hijos[wk.nombre] ?? []) items.push(...drawWorker(hijo, indent + 2, ''))
+    return items
+  }
+  if (!activos.length) {
+    proyRows.push(t([span('sin proyectos con workers abiertos', C.dim)], undefined, { wrap: 'wrap' }))
+  } else {
+    for (const p of activos) {
+      proyRows.push(t([span(`[${clip(p.sigla, 3)}] `, C.violet, { bold: true }), span(clip(p.nombre, Math.max(6, w - 10)), C.cyan, { bold: true }), span(` · ${p.workers.length}`, C.dim)]))
+      for (const wn of p.workers) proyRows.push(...drawWorker(wn, 0))
+    }
+  }
+  if (quietos.length) {
+    proyRows.push(
+      Button({
+        key: 'ol-quietos-toggle',
+        label: `${olimpoVerQuietos ? '▾' : '▸'} ${olPlural(quietos.length, 'proyecto quieto', 'proyectos quietos')}`,
+        plain: true,
+        dimColor: true,
+        onPress: () => {
+          olimpoVerQuietos = !olimpoVerQuietos
+          $.ui.invalidate('ui.render')
+        },
+      }),
+    )
+    if (olimpoVerQuietos) {
+      for (const p of quietos) {
+        const ult = p.ultima ? p.ultima.slice(5, 16).replace('T', ' ') : ''
+        proyRows.push(
+          Box({
+            key: 'ol-pq-' + p.id,
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            children: [
+              t([span(`  [${clip(p.sigla, 3)}] ${clip(p.nombre, Math.max(6, w - cellWidth(ult) - 9))}`, C.dim)]),
+              ...(ult ? [t([span(ult, C.dim)])] : []),
+            ],
+          }),
+        )
+      }
+    }
+  }
+  out.push(card('ol-proy', clip(`◈ PROYECTOS · ${activos.length} act`, w - 3), C.violet, proyRows))
+
+  // Tarjeta TAREAS (/api/tareas).
+  const tarRows: any[] = []
+  let tarTitulo = '◈ TAREAS'
+  if (!olimpoTareas) {
+    tarRows.push(t([span(olimpoTareasErr ? '✗ ' + olimpoTareasErr : 'leyendo tareas…', olimpoTareasErr ? C.red : C.muted)], undefined, { wrap: 'wrap' }))
+  } else {
+    const td = olimpoTareas
+    const cnts = olimpoTareasCuentas(td.tareas)
+    tarTitulo = `◈ TAREAS · ${td.en_curso} en curso`
+    if (td.fuera > 0) tarRows.push(t([span(`+${td.fuera} en otros perfiles`, C.dim)]))
+    tarRows.push(
+      Box({
+        key: 'ol-t-filtros',
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        columnGap: 1,
+        children: OLIMPO_TAREA_FILTROS.map((f) =>
+          chip('ol-tf-' + f, `${olimpoTareaFiltro === f ? '◆ ' : ''}${OLIMPO_TAREA_FILTRO_LABEL[f]} ${cnts[f]}`, olimpoTareaFiltro === f, C.tabBg, () => {
+            olimpoTareaFiltro = f
+            $.ui.invalidate('ui.render')
+          }),
+        ),
+      }),
+    )
+    const filtradas = olimpoTareasFiltrar(td.tareas, olimpoTareaFiltro)
+    const msgVacio = olimpoTareasVacio(td, olimpoTareaFiltro)
+    if (msgVacio) {
+      tarRows.push(t([span(msgVacio, C.dim)], undefined, { wrap: 'wrap' }))
+    } else {
+      const maxT = 12
+      for (const tk of filtradas.slice(0, maxT)) {
+        const est = OLIMPO_TAREA_ESTADO[tk.estado] || { label: tk.estado, kind: 'dim' as const }
+        const leftLbl = `#${tk.tarea}${tk.proyecto ? ' ' + tk.proyecto : ''}`
+        const maxLeft = Math.max(6, w - cellWidth(est.label) - 2)
+        const mov = tk.ultimo ? [tk.ultimo.que, tk.ultimo.worker].filter(Boolean).join(' ') : ''
+        const cuando = tk.ultimo ? olimpoHace(tk.ultimo.ts) : ''
+        const det = [`${tk.workers.length}w`, tk.abiertos.length ? `${tk.abiertos.length} ab` : '0 ab', mov, cuando].filter(Boolean).join(' · ')
+        const alertas: string[] = []
+        if (tk.te_necesita > 0 && tk.estado !== 'te_necesita') alertas.push(`● ${tk.te_necesita} te necesita`)
+        if (tk.cuenta_cortada > 0) alertas.push('⚠ sin cuenta')
+        tarRows.push(
+          Box({
+            key: 'ol-t-' + tk.tarea + '-' + tk.proyecto,
+            flexDirection: 'column',
+            children: [
+              Box({
+                key: 'ol-th-' + tk.tarea + '-' + tk.proyecto,
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                children: [
+                  t([span(clip(leftLbl, maxLeft), C.text, { bold: tk.estado !== 'terminada' })]),
+                  t([span(est.label, toneOf(est.kind), { bold: est.kind === 'bad' || est.kind === 'work' })]),
+                ],
+              }),
+              ...(alertas.length ? [t([span('  ' + alertas.join(' · '), C.red, { bold: true })], undefined, { wrap: 'wrap' })] : []),
+              t([span('  ' + clip(det, w - 2), C.dim)]),
+            ],
+          }),
+        )
+      }
+      if (filtradas.length > maxT) tarRows.push(t([span(`  +${filtradas.length - maxT} tareas más`, C.dim)]))
+    }
+    if (olimpoTareasErr) tarRows.push(t([span('✗ ' + olimpoTareasErr, C.red)]))
+  }
+  out.push(card('ol-tareas', clip(tarTitulo, w - 3), C.cyan, tarRows))
+
+  return out
+}
+
 const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 
 const heatColor = (n: number) => (n <= 0 ? 0x3a2d52 : n === 1 ? RGB.violet : n <= 3 ? RGB.purple : n <= 6 ? RGB.lime : n <= 10 ? RGB.orange : RGB.red)
@@ -2138,18 +2932,19 @@ function draw($: any, e: any) {
       ]
     : []
   // Pestañas de adentro de ORQ, con el mismo look que las numeradas de NERV (1: MAGI 2: GIT…).
-  const orqTab = (id: 'flujo' | 'modelos', label: string, hotkey: string) =>
+  const orqTabW = Math.floor((cols - 2) / 3)
+  const orqTab = (id: 'flujo' | 'modelos' | 'olimpo', label: string, hotkey: string) =>
     Box({
       key: 'orqtabbox-' + id,
-      width: Math.floor((cols - 1) / 2),
+      width: orqTabW,
       justifyContent: 'center',
       backgroundColor: orqSub === id ? C.tabBg : undefined,
-      children: [Button({ key: 'orqtab-' + id, label: orqSub === id ? `◆ ${label}` : label, hotkey, plain: true, dimColor: orqSub !== id, onPress: () => setOrqView($, true, id) })],
+      children: [Button({ key: 'orqtab-' + id, label: clip(orqSub === id ? `◆ ${label}` : label, Math.max(1, orqTabW - 3)), hotkey, plain: true, dimColor: orqSub !== id, onPress: () => setOrqView($, true, id) })],
     })
   // `ind` es la posición del scroll ('↕ 12-40/60'), al final de la línea de abajo de las pestañas.
   const orqHead = (ind: string) => [
     ...flaps,
-    Box({ key: 'orqtabs', flexDirection: 'row', columnGap: 1, children: [orqTab('flujo', 'FLUJO', '1'), orqTab('modelos', 'MODELOS', '2')] }),
+    Box({ key: 'orqtabs', flexDirection: 'row', columnGap: 1, children: [orqTab('flujo', 'FLUJO', '1'), orqTab('modelos', 'MODELOS', '2'), orqTab('olimpo', 'OLIMPO', '3')] }),
     ind ? Box({ key: 'orq-scroll', children: [t([span('─'.repeat(Math.max(0, cols - cellWidth(ind) - 1)) + ' ', C.dim), span(ind, C.muted)])] }) : t([span('─'.repeat(Math.max(0, cols)), C.dim)]),
   ]
   // ORQ en el dock scrollea como las pestañas de NERV: cabecera fija y el resto se mueve.
@@ -2173,6 +2968,10 @@ function draw($: any, e: any) {
   if (orqView && orqSub === 'modelos') {
     g0nShown = -1
     return orqFrame([Box({ key: 'om', flexDirection: 'column', children: drawOrqModelos($, e, { t, span, card, chip, w }) })])
+  }
+  if (orqView && orqSub === 'olimpo') {
+    g0nShown = -1
+    return orqFrame([Box({ key: 'ol', flexDirection: 'column', children: drawOrqOlimpo($, e, { t, span, card, chip, w }) })])
   }
   if (orqView) {
     // El cartel de ORQ usa el reloj y el contador de cuadros del g0n: sólo hay uno de los dos a la vista.
@@ -5377,6 +6176,26 @@ export function register(on: any) {
     orqCmd = orqCustom || orqCmd
     orqOn = orqRol
     orqView = orqRol
+    orqSub = 'flujo'
+    const olPort = Number((await $.env.get('OLIMPO_PUERTO').catch(() => '')) || '')
+    olimpoUrl = `http://127.0.0.1:${Number.isInteger(olPort) && olPort >= 1024 && olPort <= 65535 ? olPort : 7790}`
+    const envWs = olimpoWsNum(await $.env.get('ORQ_WS').catch(() => ''))
+    olimpoSessionWs = envWs ?? 1
+    olimpoWs = olimpoSessionWs
+    olimpoWsResolved = envWs !== undefined
+    olimpoPerfil = 'todo'
+    olimpoTareaFiltro = 'en_curso'
+    olimpoVerQuietos = false
+    olimpoMapa = undefined
+    olimpoMapaRaw = ''
+    olimpoTareas = undefined
+    olimpoTareasRaw = ''
+    olimpoErr = ''
+    olimpoTareasErr = ''
+    olimpoNota = ''
+    olimpoBooted = false
+    olimpoMapaBusy = false
+    olimpoTareasBusy = false
     if (orqRol) void refreshOrq($)
     else if ((await $.env.get('NERV_ORQ').catch(() => '')) !== '0') void probeOrq($)
     if (home) {
@@ -5481,6 +6300,7 @@ export function register(on: any) {
       return { text: `NERV: unidad ${THEMES[themeId].label}` }
     }
     if (arg === 'orq' && orqOn) setOrqView($, true)
+    if (arg === 'olimpo' && orqOn) setOrqView($, true, 'olimpo')
     if (arg === 'yt' || arg.startsWith('yt ')) {
       orqView = false
       tab = 'yt'
