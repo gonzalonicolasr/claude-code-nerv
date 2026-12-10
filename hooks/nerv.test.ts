@@ -3534,3 +3534,34 @@ test('OLIMPO en ORQ más alto que el panel: scrollea con rueda manteniendo orqta
   const abajo = (await indicador(m))!
   expect(abajo.hasta).toBe(abajo.total)
 })
+
+test('render con working=true, subagentes + tareas de sesión y prefs corrupto no duplica keys ni tira excepción', async ($, on) => {
+  mock.env(on, { HOME: '/h' })
+  mock.store(on)
+  mock.clock(on)
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/tmp' }))
+  on('fs.list', async (_$: any, e: any) => ({ value: String(e.path).includes('/tasks/') ? [{ name: '1.json', kind: 'file' }] : [] }))
+  on('fs.read', async (_$: any, e: any) => {
+    if (String(e.path).endsWith('/1.json')) return { value: JSON.stringify({ id: '1', subject: 'revisar render', status: 'in_progress', blockedBy: [] }) }
+    if (String(e.path).endsWith('prefs.json')) return { value: '{corrupto' }
+    return { value: '' }
+  })
+  on('fs.write', async () => ({ value: undefined }))
+  on('process.run', async () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }))
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('agent.spawn', async () => ({ agentId: 'a1', model: 'opus' }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.turn.start({ turnId: 't1', text: 'hola' })
+  await $.agent.spawn({ description: 'worker', prompt: 'x', subagentType: 'general' } as any)
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  const tree = await m.drawn()
+  const keys = ytFind(tree, (k) => k === 'tasks' || k === 'session-tasks' || k === 'fold-tasks' || k === 'fold-session-tasks').map((n: any) => n.key ?? n.props?.key)
+  expect(new Set(keys).size).toBe(keys.length)
+  // Cambiar effort con working=true y prefs.json corrupto no rompe el render ni tira rechazo.
+  for (const id of ['low', 'medium', 'high', 'xhigh', 'max', 'max']) {
+    await m.press({ key: 'eff-' + id })
+    expect(JSON.stringify(await m.drawn())).toContain('OPERANDO')
+  }
+})

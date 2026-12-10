@@ -373,18 +373,20 @@ const ago = (ms: number) => {
 }
 const heat = (p: number) => (p >= 90 ? C.red : p >= 70 ? C.amber : C.lime)
 const energyBar = (p: number, w: number, hue: string, t = now()) => {
-  const filled = Math.max(p > 0 ? 1 : 0, Math.min(w, Math.round((p / 100) * w)))
+  const safe = Number.isFinite(p) ? p : 0
+  const width = Math.max(1, Math.floor(w))
+  const filled = Math.max(safe > 0 ? 1 : 0, Math.min(width, Math.round((safe / 100) * width)))
   const base = int(hue)
   const step = Math.floor(t / 70)
   const glint = step % (filled + 4)
   const cells: { ch: number; color: number }[] = []
-  for (let i = 0; i < w; i++) {
+  for (let i = 0; i < width; i++) {
     if (i < filled) {
       let c = mix(int(C.ink), base, 0.45 + (0.55 * (i + 1)) / filled)
       if (i === glint) c = mix(base, 0xffffff, 0.6)
       else if (i === glint - 1 || i === glint + 1) c = mix(base, 0xffffff, 0.25)
       if (i === filled - 1 && step % 3 === 0) c = mix(c, 0xffffff, 0.35)
-      if (p >= 90 && Math.floor(t / 250) % 2 === 0) c = mix(c, int(C.red), 0.4)
+      if (safe >= 90 && Math.floor(t / 250) % 2 === 0) c = mix(c, int(C.red), 0.4)
       cells.push({ ch: 0x2501, color: c })
     } else cells.push((step + i * 5) % 29 === 0 ? { ch: 0xb7, color: mix(int(C.dim), base, 0.45) } : { ch: 0x2508, color: int(C.dim) })
   }
@@ -399,19 +401,21 @@ const gaugeCells = (p: number, w: number, hue: string) => {
 let gauges: { key: string; p: number; w: number; hue: string }[] = []
 
 const dots = (p: number, w: number) => {
-  const f = Math.max(0, Math.min(w, Math.round((p / 100) * w)))
-  return '●'.repeat(f) + '·'.repeat(w - f)
+  const width = Math.max(0, Math.floor(w))
+  const safe = Number.isFinite(p) ? p : 0
+  const f = Math.max(0, Math.min(width, Math.round((safe / 100) * width)))
+  return '●'.repeat(f) + '·'.repeat(width - f)
 }
 const blink = () => Math.floor(frame / 4) % 2 === 0
 const tag = (text: string, name: string) => (text.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`)) || [])[1]
 
 const label = (e: any) => {
-  if (e.tool === 'Bash') return e.description || e.command || 'Bash'
-  if (EDIT_TOOLS.includes(e.tool) || e.tool === 'Read') return base(e.file_path || e.notebook_path || '')
-  if (e.tool === 'Grep' || e.tool === 'Glob') return e.pattern || ''
-  if (e.tool === 'Agent' || e.tool === 'Task') return e.description || ''
-  if (e.tool === 'WebFetch') return (e.url || '').replace(/^https?:\/\//, '').split('/')[0]
-  if (e.tool === 'WebSearch') return e.query || ''
+  if (e.tool === 'Bash') return String(e.description || e.command || 'Bash')
+  if (EDIT_TOOLS.includes(e.tool) || e.tool === 'Read') return base(String(e.file_path || e.notebook_path || ''))
+  if (e.tool === 'Grep' || e.tool === 'Glob') return String(e.pattern || '')
+  if (e.tool === 'Agent' || e.tool === 'Task') return String(e.description || '')
+  if (e.tool === 'WebFetch') return String(e.url || '').replace(/^https?:\/\//, '').split('/')[0]
+  if (e.tool === 'WebSearch') return String(e.query || '')
   return ''
 }
 
@@ -445,23 +449,23 @@ const EFFORTS = [
 ]
 
 const effortLevel = (v = effort) => {
-  if (typeof v === 'number') return Math.max(1, Math.min(5, Math.round(Math.log2(Math.max(1024, v) / 1024)) + 1))
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.max(1, Math.min(5, Math.round(Math.log2(Math.max(1024, v) / 1024)) + 1)) : 0
   return EFFORTS.findIndex((x) => x.id === v) + 1
 }
 
-const effortName = () => (typeof effort === 'number' ? `${Math.round(effort / 1000)}K` : EFFORTS[effortLevel() - 1]?.name || '–')
+const effortName = () => (typeof effort === 'number' && Number.isFinite(effort) ? `${Math.round(effort / 1000)}K` : EFFORTS[effortLevel() - 1]?.name || '–')
 
 const hex = (n: number) => '#' + n.toString(16).padStart(6, '0')
 
 const setEffort = (v: string | number | undefined) => {
-  if (v === undefined || v === effort) return
+  if (v === undefined || v === effort || (typeof v === 'number' && !Number.isFinite(v))) return
   effortFrom = effortShown()
   effortAt = now()
   effort = v
 }
 
 const effortShown = () => {
-  const k = Math.min(1, (now() - effortAt) / 1100)
+  const k = Math.max(0, Math.min(1, (now() - effortAt) / 1100))
   return effortFrom + (effortLevel() - effortFrom) * (1 - (1 - k) ** 3)
 }
 
@@ -2768,7 +2772,8 @@ const SCAN_COLOR: Record<string, number> = {
 }
 
 const mix = (a: number, b: number, k: number) => {
-  const ch = (s: number) => Math.round(((a >> s) & 255) * (1 - k) + ((b >> s) & 255) * k)
+  const t = Number.isFinite(k) ? Math.max(0, Math.min(1, k)) : 0
+  const ch = (s: number) => Math.round(((a >> s) & 255) * (1 - t) + ((b >> s) & 255) * t)
   return (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
@@ -3056,7 +3061,7 @@ function draw($: any, e: any) {
         ]),
         t([
           ...(compact && !narrow ? [0, 1, 2].map((i) => span(` ${'メバカ'[i]}·${vote(i).word} `, vote(i).fg, { bold: vote(i).on })) : []),
-          span(compact ? ' ' : ''),
+          ...(compact ? [span(' ', C.dim)] : []),
           working
             ? span(` ${SPIN[frame % 4]} OPERANDO `, ink, { bold: true, backgroundColor: C.lime })
             : span(' ◎ EN ESPERA ', C.muted, { backgroundColor: C.chip }),
@@ -3247,7 +3252,7 @@ function draw($: any, e: any) {
       if (done.length) rows.push(t([span('✓ ', C.lime), span(`${done.length} hecha${done.length > 1 ? 's' : ''}`, C.muted), ...(done.length ? [span(' · última: ' + clip(done.at(-1)!.subject, Math.max(6, w - 22)), C.dim)] : [])]))
       const bar = Math.max(3, Math.min(8, w - 36))
       const k = Math.round((done.length / sessionTasks.length) * bar)
-      out.push(scard('tasks', `▣ TAREAS ${done.length}/${sessionTasks.length} ${'■'.repeat(k)}${'·'.repeat(bar - k)}`, doing.length ? C.orange : C.violet, rows, 12))
+      out.push(scard('session-tasks', `▣ TAREAS ${done.length}/${sessionTasks.length} ${'■'.repeat(k)}${'·'.repeat(bar - k)}`, doing.length ? C.orange : C.violet, rows, 12))
     }
     if (health.when) out.push(t([span(health.ok ? '♥ ' : '✖ ', health.ok ? C.lime : C.red), span(clip(health.text, w - 10), health.ok ? C.muted : C.red), span(' ' + health.when, C.dim)]))
     out.push(
@@ -3417,7 +3422,7 @@ function draw($: any, e: any) {
       )
       if (n.dur) {
         const bw = Math.max(6, w - 3)
-        const f = Math.min(bw, Math.round(((n.pos || 0) / n.dur) * bw))
+        const f = Math.max(0, Math.min(bw, Math.round(((n.pos || 0) / n.dur) * bw)))
         const hue = n.pause ? C.amber : C.lime
         nowRows.push(t([span('━'.repeat(f), hue), span('●', hue), span('┈'.repeat(bw - f), C.dim)]))
         nowRows.push(kv([span(clockOf(n.pos || 0), C.muted)], [span(clockOf(n.dur), C.dim)]))
@@ -3648,7 +3653,7 @@ function draw($: any, e: any) {
         const top = Math.max(1, ...rows.map((r) => r.count))
         const bw = Math.max(4, w - lw - 7)
         return rows.map((r) => {
-          const f = Math.max(1, Math.round((r.count / top) * bw))
+          const f = Math.max(1, Math.min(bw, Math.round((r.count / top) * bw)))
           return t([span(clip(r.name, lw).padEnd(lw) + ' ', mark(r) ? C.lime : C.muted, mark(r) ? { bold: true } : {}), span('━'.repeat(f), color(r)), span('┈'.repeat(bw - f), C.dim), span(` ${r.count}`.padStart(5), C.text)])
         })
       }
@@ -3683,7 +3688,7 @@ function draw($: any, e: any) {
             flexDirection: 'row',
             children: [
               chip('nodd-on', on ? '● PRENDIDO' : 'prender', on, C.tabBg, () => void noddCmd($, 'on')),
-              t([span(' ')]),
+              t([span(' ', C.dim)]),
               chip('nodd-off', !on ? '○ APAGADO' : 'apagar', !on, C.tabBg, () => void noddCmd($, 'off')),
             ],
           }),
@@ -4020,7 +4025,10 @@ let prefsStamp = -1
 
 async function savePrefs($: any, patch: Record<string, unknown>) {
   if (!home) return
-  const cur = JSON.parse((await $.fs.read(prefsPath()).catch(() => '')) || '{}')
+  let cur: Record<string, unknown> = {}
+  try {
+    cur = JSON.parse((await $.fs.read(prefsPath()).catch(() => '')) || '{}')
+  } catch {}
   await $.process.run(['mkdir', '-p', `${home}/.local/state/nerv`], { timeoutMs: 5000 }).catch(() => undefined)
   await $.fs.write(prefsPath(), JSON.stringify({ ...cur, ...patch }) + '\n').catch(() => undefined)
   prefsStamp = (await $.fs.stat(prefsPath()).catch(() => undefined))?.mtimeMs ?? prefsStamp
@@ -5190,7 +5198,7 @@ async function refreshModels($: any, force = false) {
     const r = await $.process
       .run(['sh', '-c', `curl -s -m 8 -H "Authorization: Bearer $("$HOME/.local/bin/claude-go-key")" ${CPAM_URL}/v1/models`], { timeoutMs: 12000 })
       .catch(() => undefined)
-    const ids = r?.exitCode === 0 ? ((JSON.parse(r.stdout || '{}')?.data || []) as any[]).map((x) => String(x.id)).filter(Boolean) : []
+    const ids = r?.exitCode === 0 ? [...new Set(((JSON.parse(r.stdout || '{}')?.data || []) as any[]).map((x) => String(x.id)).filter(Boolean))] : []
     if (!ids.length) throw new Error('el CPAM no respondió (127.0.0.1:8317)')
     // Etiquetas de los grupos: prefijo → email, de los json de auth del CPAM (sólo esos dos campos).
     const emails: Record<string, string> = {}
@@ -6494,7 +6502,12 @@ export function register(on: any) {
     return r
   })
 
-  on('ui.render', { component: 'Pane' }, async ($: any, e: any, next: any) => {
+  on('session.stop', ($: any, e: any, next: any) => {
+    setTimeout(() => $.ui.invalidate('ui.render'), 50)
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane' }, ($: any, e: any, next: any) => {
     if (e.requestId !== PANE) return next(e)
     try {
       return draw($, e)
@@ -6506,47 +6519,60 @@ export function register(on: any) {
 
   on('ui.render', { component: 'Spinner' }, async ($: any, e: any, next: any) => {
     if (quiet) return next(e)
-    const ctx = usage?.context?.percent ?? 0
-    const sync = Math.min(99.9, Math.max(0, 98 - ctx + Math.sin(frame * 0.7) * 1.7))
-    const doing = activity ? ` · ${activity.tool} ${mmss(now() - activity.start)}` : ''
-    const mode = e.props.mode || 'thinking'
-    const words = VERBS[mode] || VERBS.thinking
-    const word = words[Math.floor(turnStart / 1000) % words.length]
-    const rest = await next({ ...e, props: { ...e.props, word, suffix: `${e.props.suffix || ''} · SYNC ${sync.toFixed(1)}%${doing}` } })
+    let rest: any
+    try {
+      const ctx = usage?.context?.percent ?? 0
+      const sync = Math.min(99.9, Math.max(0, 98 - ctx + Math.sin(frame * 0.7) * 1.7))
+      const doing = activity ? ` · ${activity.tool} ${mmss(now() - activity.start)}` : ''
+      const mode = e.props.mode || 'thinking'
+      const words = VERBS[mode] || VERBS.thinking
+      const word = words[Math.floor(turnStart / 1000) % words.length]
+      rest = await next({ ...e, props: { ...e.props, word, suffix: `${e.props.suffix || ''} · SYNC ${sync.toFixed(1)}%${doing}` } })
+    } catch {
+      return next(e)
+    }
     if (e.surface !== 'terminal') return rest
     try {
       const { Box, Raster } = $.ui.resolve(e)
       if (!Raster) return rest
-      return Box({ flexDirection: 'row', columnGap: 1, children: [Box({ marginTop: 1, children: [Raster({ key: 'scan', columns: SCAN_W, rows: 1, cells: scanCells(mode) })] }), rest] })
+      return Box({ flexDirection: 'row', columnGap: 1, children: [Box({ marginTop: 1, children: [Raster({ key: 'scan', columns: SCAN_W, rows: 1, cells: scanCells(e.props.mode || 'thinking') })] }), rest] })
     } catch {
       return rest
     }
   })
 
-  on('ui.render', { component: 'ToolUse' }, async ($: any, e: any, next: any) => {
+  on('ui.render', { component: 'ToolUse' }, ($: any, e: any, next: any) => {
     if (quiet || e.surface !== 'terminal' || !e.props.tool) return next(e)
-    if (cxTool(e.props.tool)) return cxToolCard($.ui.resolve(e), [e.props])
-    const { Box, Text } = $.ui.resolve(e)
-    const { g, c } = toolGlyph(e.props)
-    const { name, arg } = toolHead(String(e.props.tool), e.props.input)
-    const head = Text({ wrap: 'truncate', children: [Text({ color: c, children: [g + ' '] }), Text({ color: C.text, bold: true, children: [name] }), ...(arg && e.props.tool !== 'Bash' ? [Text({ color: C.muted, children: [` ${arg}`] })] : [])] })
-    if (e.props.tool !== 'Bash' || !arg) return head
-    return Box({ flexDirection: 'column', children: [head, Text({ wrap: 'truncate', color: C.dim, children: [`  $ ${arg}`] })] })
+    try {
+      if (cxTool(e.props.tool)) return cxToolCard($.ui.resolve(e), [e.props])
+      const { Box, Text } = $.ui.resolve(e)
+      const { g, c } = toolGlyph(e.props)
+      const { name, arg } = toolHead(String(e.props.tool), e.props.input)
+      const head = Text({ wrap: 'truncate', children: [Text({ color: c, children: [g + ' '] }), Text({ color: C.text, bold: true, children: [name] }), ...(arg && e.props.tool !== 'Bash' ? [Text({ color: C.muted, children: [` ${arg}`] })] : [])] })
+      if (e.props.tool !== 'Bash' || !arg) return head
+      return Box({ flexDirection: 'column', children: [head, Text({ wrap: 'truncate', color: C.dim, children: [`  $ ${arg}`] })] })
+    } catch {
+      return next(e)
+    }
   })
 
-  on('ui.render', { component: 'ToolGroup' }, async ($: any, e: any, next: any) => {
+  on('ui.render', { component: 'ToolGroup' }, ($: any, e: any, next: any) => {
     const calls: any[] = e.props.calls || []
     if (quiet || e.surface !== 'terminal' || e.props.isExpanded || !calls.length) return next(e)
-    const ui = $.ui.resolve(e)
-    const { Box, Text } = ui
-    const cx = calls.filter((x) => cxTool(x.tool))
-    const rest = cx.length ? calls.filter((x) => !cxTool(x.tool)) : calls
-    if (!rest.length) return cxToolCard(ui, cx)
-    const live = rest.find((x) => x.isRunning)
-    const { g, c } = toolGlyph({ isRunning: !!live, isErrored: rest.some((x) => x.isErrored), isInterrupted: rest.some((x) => x.isInterrupted) })
-    const now = live ? toolHead(live.tool, live.input) : undefined
-    const line = Text({ wrap: 'truncate', children: [Text({ color: c, children: [g + ' '] }), Text({ color: C.muted, children: [groupSummary(rest)] }), ...(now ? [Text({ color: C.dim, children: [`  ${now.name}${now.arg && live.tool !== 'Bash' ? ' ' + now.arg : ''}`] })] : [])] })
-    return cx.length ? Box({ flexDirection: 'column', children: [line, cxToolCard(ui, cx)] }) : line
+    try {
+      const ui = $.ui.resolve(e)
+      const { Box, Text } = ui
+      const cx = calls.filter((x) => cxTool(x.tool))
+      const rest = cx.length ? calls.filter((x) => !cxTool(x.tool)) : calls
+      if (!rest.length) return cxToolCard(ui, cx)
+      const live = rest.find((x) => x.isRunning)
+      const { g, c } = toolGlyph({ isRunning: !!live, isErrored: rest.some((x) => x.isErrored), isInterrupted: rest.some((x) => x.isInterrupted) })
+      const now = live ? toolHead(live.tool, live.input) : undefined
+      const line = Text({ wrap: 'truncate', children: [Text({ color: c, children: [g + ' '] }), Text({ color: C.muted, children: [groupSummary(rest)] }), ...(now ? [Text({ color: C.dim, children: [`  ${now.name}${now.arg && live.tool !== 'Bash' ? ' ' + now.arg : ''}`] })] : [])] })
+      return cx.length ? Box({ flexDirection: 'column', children: [line, cxToolCard(ui, cx)] }) : line
+    } catch {
+      return next(e)
+    }
   })
 
   on('ui.render', { component: 'UserMessage' }, async ($: any, e: any, next: any) => {
@@ -6562,28 +6588,40 @@ export function register(on: any) {
     }
   })
 
-  on('ui.render', { component: 'AssistantMessage' }, async ($: any, e: any, next: any) => {
+  on('ui.render', { component: 'AssistantMessage' }, ($: any, e: any, next: any) => {
     const text = String(e.props.text || '')
     if (quiet || e.surface !== 'terminal' || !text || text.length > 10000) return next(e)
-    const { Box, Text, Markdown } = $.ui.resolve(e)
-    if (!Markdown) return next(e)
-    return Box({
-      flexDirection: 'row',
-      children: [Box({ width: 2, flexShrink: 0, children: [Text({ color: C.purple, children: [e.props.isFirstOfReply ? '◆' : ' '] })] }), Box({ flexGrow: 1, flexShrink: 1, children: [Markdown({ text })] })],
-    })
+    try {
+      const { Box, Text, Markdown } = $.ui.resolve(e)
+      if (!Markdown) return next(e)
+      return Box({
+        flexDirection: 'row',
+        children: [Box({ width: 2, flexShrink: 0, children: [Text({ color: C.purple, children: [e.props.isFirstOfReply ? '◆' : ' '] })] }), Box({ flexGrow: 1, flexShrink: 1, children: [Markdown({ text })] })],
+      })
+    } catch {
+      return next(e)
+    }
   })
 
-  on('ui.render', { component: 'TurnDuration' }, async ($: any, e: any, next: any) => {
+  on('ui.render', { component: 'TurnDuration' }, ($: any, e: any, next: any) => {
     if (quiet || e.surface !== 'terminal' || typeof e.props.durationMs !== 'number') return next(e)
-    const { Text } = $.ui.resolve(e)
-    return Text({ wrap: 'truncate', children: [Text({ color: C.purple, children: ['◆ '] }), Text({ color: C.muted, children: ['完了'] }), Text({ color: C.dim, children: [` · ${took(e.props.durationMs)}`] })] })
+    try {
+      const { Text } = $.ui.resolve(e)
+      return Text({ wrap: 'truncate', children: [Text({ color: C.purple, children: ['◆ '] }), Text({ color: C.muted, children: ['完了'] }), Text({ color: C.dim, children: [` · ${took(e.props.durationMs)}`] })] })
+    } catch {
+      return next(e)
+    }
   })
 
-  on('ui.render', { component: 'InfoNotice' }, async ($: any, e: any, next: any) => {
+  on('ui.render', { component: 'InfoNotice' }, ($: any, e: any, next: any) => {
     const m = /^([\w.-]+): (?:plugin\.json changed\s*[—-]\s*)?reloaded\b/.exec(String(e.props.text || ''))
     if (quiet || !m || e.surface !== 'terminal') return next(e)
-    const { Text } = $.ui.resolve(e)
-    return Text({ wrap: 'truncate', color: C.dim, children: [`↻ ${m[1]} recargado`] })
+    try {
+      const { Text } = $.ui.resolve(e)
+      return Text({ wrap: 'truncate', color: C.dim, children: [`↻ ${m[1]} recargado`] })
+    } catch {
+      return next(e)
+    }
   })
 
   // La línea NERV bajo el prompt: la del engine (modo, esc to interrupt, sus pills) queda arriba intacta.
