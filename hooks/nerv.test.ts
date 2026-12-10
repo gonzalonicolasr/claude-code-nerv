@@ -3566,13 +3566,30 @@ test('render con working=true, subagentes + tareas de sesión y prefs corrupto n
   }
 })
 
-test('EFFORT con turno en curso: aplica por turn.step y $.command.run(/effort) con UI optimista y marca pendiente hasta confirmar', async ($, on) => {
-  mock.env(on, { HOME: '/h' })
+test('EFFORT (G1+M4): aplica por turn.step sin mandar /effort ni tocar settings.json, desfijar vuelve al default y no manda effort a modelos sin effort', async ($, on) => {
+  mock.env(on, { HOME: '/h', HC_TERMINAL_ID: 't3h' })
   mock.store(on)
   mock.clock(on)
-  on('fs.read', async () => ({ value: '' }))
-  on('fs.write', async () => ({ value: undefined }))
-  on('process.run', async () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }))
+  const settingsInit = JSON.stringify({ effortLevel: 'medium' }, null, 2) + '\n'
+  let settings = settingsInit
+  const settingsWrites: string[] = []
+  on('settings.read', async () => ({ value: JSON.parse(settings) }))
+  on('fs.read', async (_$: any, e: any) => ({ value: e.path === '/h/.claude/settings.json' ? settings : '' }))
+  on('fs.write', async (_$: any, e: any) => {
+    if (e.path === '/h/.claude/settings.json') {
+      settings = e.text
+      settingsWrites.push(e.text)
+    }
+    return { value: undefined }
+  })
+  const sent: string[] = []
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && String(a[2]).startsWith('setsid')) sent.push(String(a[3]))
+    return { value: { exitCode: 1, stdout: '', stderr: '' } }
+  })
+  const cmds: string[] = []
+  on('command.run', { command: 'effort' }, async (_$: any, e: any) => (cmds.push(e.args), { text: '' }))
   on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
   on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
@@ -3581,68 +3598,41 @@ test('EFFORT con turno en curso: aplica por turn.step y $.command.run(/effort) c
     steps.push({ model: e.model, effort: e.effort })
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
   })
-  const cmds: { args: string; resolve: () => void }[] = []
-  on('command.run', { command: 'effort' }, (_$: any, e: any) => new Promise((res) => cmds.push({ args: e.args, resolve: () => res({ text: '' }) })))
   await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
   await $.turn.start({ turnId: 't1', text: 'trabajando' })
   const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  // En turno: fija HIGH optimista + pendiente, sin mandar /effort ni tocar settings.json.
   await m.press({ key: 'eff-high' })
   const pendingDraw = JSON.stringify(await m.drawn())
   expect(pendingDraw).toContain(' HIGH ')
   expect(pendingDraw).toContain('fijado')
   expect(pendingDraw).toContain('pendiente')
-  expect(pendingDraw).not.toContain('esperá a que termine el turno')
-  expect(cmds.map((c) => c.args)).toEqual(['high'])
-  // El próximo pedido al modelo dentro del turno ya lleva effort='high' aunque e.effort venga undefined, y confirma.
-  for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })) {
+  expect(cmds).toEqual([])
+  expect(sent).toEqual([])
+  // M4: en un modelo sin effort (e.effort === undefined), turn.step NO inyecta effort.
+  for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 0, model: 'masia/gpt-4.1', messageCount: 1 })) {
   }
-  expect(steps).toEqual([{ model: 'claude-opus-5-5', effort: 'high' }])
+  expect(steps).toEqual([{ model: 'masia/gpt-4.1', effort: undefined }])
+  // En un modelo con effort, turn.step aplica 'high' al toque y limpia 'pendiente'.
+  for await (const _ of ($ as any).turn.step({ turnId: 't1', index: 1, model: 'claude-opus-5-5', effort: 'medium', messageCount: 2 })) {
+  }
+  expect(steps[1]).toEqual({ model: 'claude-opus-5-5', effort: 'high' })
   expect(JSON.stringify(await m.drawn())).not.toContain('pendiente')
-  // Segundo cambio confirmado al resolver $.command.run(/effort) sin necesidad de turn.step.
-  await m.press({ key: 'eff-low' })
-  expect(JSON.stringify(await m.drawn())).toContain(' LOW ')
-  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
-  expect(cmds.map((c) => c.args)).toEqual(['high', 'low'])
-  cmds[1]!.resolve()
-  for (let i = 0; i < 30 && JSON.stringify(await m.drawn()).includes('pendiente'); i++) await new Promise((r) => setTimeout(r, 10))
-  expect(JSON.stringify(await m.drawn())).not.toContain('pendiente')
-  // Soltar el effort manda /effort auto.
-  await m.press({ key: 'eff-low' })
-  expect(cmds.map((c) => c.args)).toEqual(['high', 'low', 'auto'])
-  cmds[2]!.resolve()
-  cmds[0]!.resolve()
-})
-
-test('EFFORT en reposo dentro de herdr: tipea /effort desacoplado si el prompt está vacío y respeta borradores', async ($, on) => {
-  mock.env(on, { HOME: '/h', HC_TERMINAL_ID: 't3h' })
-  mock.store(on)
-  mock.clock(on)
-  on('fs.read', async () => ({ value: '' }))
-  on('fs.write', async () => ({ value: undefined }))
-  let screen = 'algo\n❯\xa0\n'
-  const sent: string[] = []
-  on('process.run', async (_$: any, e: any) => {
-    const a = e.argv as string[]
-    if (a[0] === 'hc' && a[1] === 'read') return { value: { exitCode: 0, stdout: screen, stderr: '' } }
-    if (a[0] === 'sh' && String(a[2]).startsWith('setsid')) return (sent.push(String(a[3])), { value: { exitCode: 0, stdout: '', stderr: '' } })
-    return { value: { exitCode: 1, stdout: '', stderr: '' } }
-  })
-  const asked: string[] = []
-  on('command.run', { command: 'effort' }, async (_$: any, e: any) => (asked.push(e.args), { text: '' }))
-  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
-  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
-  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
-  await m.press({ key: 'eff-xhigh' })
-  for (let i = 0; i < 40 && !sent.length; i++) await new Promise((r) => setTimeout(r, 10))
-  expect(asked).toEqual([])
-  expect(sent).toEqual(["hc send --force 't3h' '/effort xhigh'"])
-  expect(JSON.stringify(await m.drawn())).toContain(' XHIGH ')
-  // Con borrador escrito no tipea en el pane, pero igual fija el effort para el próximo turn.step.
-  screen = 'algo\n❯\xa0mensaje sin enviar\n'
+  // Si se fija otro nivel en el último step del turno y cierra el turno sin otro turn.step, 'pendiente' igual se limpia.
   await m.press({ key: 'eff-max' })
-  await new Promise((r) => setTimeout(r, 30))
-  expect(sent.length).toBe(1)
-  expect(JSON.stringify(await m.drawn())).toContain(' MAX ')
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  expect(JSON.stringify(await m.drawn())).not.toContain('pendiente')
+  // Desfijar vuelve al default original ('medium'), nunca tocó settings.json ni mandó /effort.
+  await m.press({ key: 'eff-max' })
+  const unfixed = JSON.stringify(await m.drawn())
+  expect(unfixed).toContain(' MEDIUM ')
+  expect(unfixed).not.toContain('fijado')
+  expect(unfixed).not.toContain('pendiente')
+  expect(cmds).toEqual([])
+  expect(sent).toEqual([])
+  expect(settingsWrites).toEqual([])
+  expect(settings).toBe(settingsInit)
 })
 
 test('MODELOS: "usar acá" por el CPAM con turno en curso aplica por turn.step y $.command.run(/model), restaura settings y revierte si falla', async ($, on) => {
@@ -3828,4 +3818,167 @@ test('CUENTA en CPAM con turno en curso: cambiar gon→priv8 aplica en caliente 
   for (let i = 0; i < 40 && !modelCmds.length; i++) await new Promise((r) => setTimeout(r, 10))
   expect(modelCmds).toEqual(['priv8/claude-opus-5-5'])
   expect(exits).toEqual([])
+})
+
+test('REINICIO DIFERIDO (G2): si arranca otro turno antes de lanzar el ayudante no cierra ni pierde el pendiente, y RELAUNCH_PY espera mientras claude siga vivo', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1' })
+  mock.store(on)
+  mock.clock(on)
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/tmp' }))
+  const spawned: string[][] = []
+  let holdRead: (() => void) | undefined
+  let slowFirst = true
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models')) return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'nan/qwen3.8-flash' }] }), stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'read') {
+      if (slowFirst) {
+        slowFirst = false
+        await new Promise<void>((res) => (holdRead = res))
+      }
+      return { value: { exitCode: 0, stdout: '❯\xa0\n', stderr: '' } }
+    }
+    if (a[0] === 'herdr' && a[2] === 'process-info')
+      return { value: { exitCode: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ name: 'claude', argv: ['claude'] }] } } }), stderr: '' } }
+    if (a.join(' ').includes('"type":"user"')) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (a[0] === 'sh' && a[2]?.startsWith('setsid')) spawned.push(a)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  const exits: number[] = []
+  on('command.run', { command: 'exit' }, async () => (exits.push(1), { text: '' }))
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't1', text: 'uno' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-swap' })
+  // Termina t1 y empieza el flush; mientras lee el pane arranca t2.
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 40 && !holdRead; i++) await new Promise((r) => setTimeout(r, 10))
+  await $.turn.start({ turnId: 't2', text: 'dos' })
+  holdRead!()
+  await new Promise((r) => setTimeout(r, 40))
+  // No lanzó ayudante ni /exit, y sigue pendiente para el cierre de t2.
+  expect(spawned).toEqual([])
+  expect(exits).toEqual([])
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  // Al cerrar t2 en reposo real, ahora sí lanza el ayudante y /exit.
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'fin', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 50 && !exits.length; i++) await new Promise((r) => setTimeout(r, 10))
+  expect(exits).toEqual([1])
+  expect(spawned.length).toBe(1)
+  // El ayudante espera mientras claude siga vivo (no se corta a los 10 s fijos).
+  const py = spawned[0]![3]!
+  expect(py).toContain("p.get('name')=='claude'")
+  expect(py).not.toContain('for _ in range(40):')
+})
+
+test('REINICIO DIFERIDO (M1+M2): turno cortado con Esc o con borrador en el prompt conserva el pendiente y lo aplica en el próximo reposo', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1' })
+  mock.store(on)
+  const clock = mock.clock(on)
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/tmp' }))
+  let screen = '❯\xa0mensaje a medio escribir\n'
+  const spawned: string[][] = []
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models')) return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'nan/qwen3.8-flash' }] }), stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'read') return { value: { exitCode: 0, stdout: screen, stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'process-info')
+      return { value: { exitCode: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ name: 'claude', argv: ['claude'] }] } } }), stderr: '' } }
+    if (a.join(' ').includes('"type":"user"')) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (a[0] === 'sh' && a[2]?.startsWith('setsid')) spawned.push(a)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  const exits: number[] = []
+  on('command.run', { command: 'exit' }, async () => (exits.push(1), { text: '' }))
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't1', text: 'uno' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-swap' })
+  // M1: turno cortado con Esc (isAborted: true) no consume el pendiente ni intenta /exit.
+  await $.turn.complete({ turnId: 't1', reason: 'aborted', answer: '', durationMs: 500, isAborted: true, usage: null } as any)
+  await new Promise((r) => setTimeout(r, 30))
+  expect(spawned).toEqual([])
+  expect(exits).toEqual([])
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  // M2: próximo turno termina normal pero hay borrador en el prompt → sigue pendiente con aviso.
+  await $.turn.start({ turnId: 't2', text: 'dos' })
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('texto en el prompt'); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(spawned).toEqual([])
+  expect(exits).toEqual([])
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  // Apenas el usuario borra el borrador en reposo, el próximo tick lo aplica solo.
+  screen = '❯\xa0\n'
+  await clock.advance(2500)
+  for (let i = 0; i < 50 && !exits.length; i++) await new Promise((r) => setTimeout(r, 10))
+  expect(exits).toEqual([1])
+  expect(spawned.length).toBe(1)
+})
+
+test('GANA EL ÚLTIMO (M3) y verificación real de /model (m1): cambio en caliente cancela reinicio encolado y /model sin efecto no miente ✓', async ($, on) => {
+  mock.env(on, { HOME: '/h', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317', HERDR_PANE_ID: 'w1:p1' })
+  mock.store(on)
+  mock.clock(on)
+  let modelNow = 'gon/claude-opus-5-5'
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.model', async () => ({ value: modelNow }))
+  on('session.cwd', async () => ({ value: '/h/proj' }))
+  const exits: number[] = []
+  const spawned: string[][] = []
+  let applyModel = true
+  on('command.run', { command: 'exit' }, async () => (exits.push(1), { text: '' }))
+  on('command.run', { command: 'model' }, async (_$: any, e: any) => {
+    if (applyModel) modelNow = e.args
+    return { text: '' }
+  })
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models'))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'gon/claude-opus-5-5' }, { id: 'nan/qwen3.8-flash' }, { id: 'ds/deepseek-v4-pro' }] }), stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'read') return { value: { exitCode: 0, stdout: '❯\xa0\n', stderr: '' } }
+    if (a[0] === 'sh' && a[2]?.startsWith('setsid')) spawned.push(a)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/h/proj', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't1', text: 'hola' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  // Encola "volver a Anthropic" y luego elige "usar acá" a qwen3.8-flash → gana el último, se cancela el reinicio.
+  await m.press({ key: 'mdl-back' })
+  expect(JSON.stringify(await m.drawn())).toContain('se aplica al terminar el turno')
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-here' })
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('✓'); i++) await new Promise((r) => setTimeout(r, 10))
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  await new Promise((r) => setTimeout(r, 40))
+  expect(exits).toEqual([])
+  expect(spawned).toEqual([])
+  // m1: si /model resuelve pero session.model() sigue en el viejo, avisa ⚠ y no miente ✓.
+  await $.turn.start({ turnId: 't2', text: 'dos' })
+  applyModel = false
+  await m.press({ key: 'mdl-ds/deepseek-v4-pro' })
+  await m.press({ key: 'mdl-here' })
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('siguió en'); i++) await new Promise((r) => setTimeout(r, 10))
+  const lied = JSON.stringify(await m.drawn())
+  expect(lied).toContain('⚠')
+  expect(lied).toContain('siguió en')
+  expect(lied).not.toContain('✓ deepseek-v4-pro')
 })

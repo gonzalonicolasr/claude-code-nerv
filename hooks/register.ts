@@ -157,7 +157,6 @@ let ramTotal = ''
 let effort: string | number | undefined
 let effortPick: string | undefined
 let effortPending = false
-let effortGen = 0
 let settingsEffort = ''
 let effortFrom = 0
 let effortAt = 0
@@ -628,8 +627,7 @@ async function switchAccount($: any, id: string, fromCmd = false) {
   // En el mismo pane y la misma conversación: cierra este Claude y lo retoma ahí con la otra cuenta
   // (o aplica en caliente por /model si ya estamos en el CPAM y pasamos a otro prefijo CPAM).
   const cpam = ACCOUNTS.some((a) => a.id === id && !a.conf)
-  const hotCpam = mdlCpam && cpam && working
-  acctNote = !hotCpam && ((!paneId && !hcId) || !sessionId) ? 'sólo se puede dentro de herdr' : ''
+  acctNote = !(mdlCpam && cpam && working) && ((!paneId && !hcId) || !sessionId) ? 'sólo se puede dentro de herdr' : ''
   if (!acctNote && cpam && !mdl.ids.length) await refreshModels($, true)
   let target = cpam ? cpamPick(mdl.ids, id, model) : ''
   if (!acctNote && cpam && !target) {
@@ -637,8 +635,12 @@ async function switchAccount($: any, id: string, fromCmd = false) {
     target = cpamPick(mdl.ids, id, model)
   }
   if (!acctNote && cpam && !target) acctNote = mdl.ids.length ? `el CPAM no expone ${id}/ — falta el prefix` : mdl.err || 'el CPAM no respondió'
+  const hotCpam = mdlCpam && cpam && working
+  if (!acctNote && !hotCpam && ((!paneId && !hcId) || !sessionId)) acctNote = 'sólo se puede dentro de herdr'
   if (!acctNote) {
     if (hotCpam) {
+      pendingRelaunch = undefined
+      pendingWait = ''
       acctMenu = false
       acctNote = `${acctName(id)}: cambiando (pendiente)…`
       $.ui.invalidate('ui.render')
@@ -652,7 +654,10 @@ async function switchAccount($: any, id: string, fromCmd = false) {
       if (fromCmd) setTimeout(() => void runHot(), 0)
       else await runHot()
     } else if (working) {
+      clearHotModel()
+      if (pendingRelaunch?.kind === 'model') mdlNote = ''
       pendingRelaunch = { kind: 'account', id: target, acctId: id, label: acctName(id) }
+      pendingWait = ''
       acctMenu = false
       acctNote = `${acctName(id)}: se aplica al terminar el turno (pendiente)`
     } else {
@@ -1019,6 +1024,7 @@ function startFast($: any) {
   fast.push(
     $.clock.every(125, () => {
       frame++
+      if (!working && pendingRelaunch && pendingWait === 'draft' && frame % 16 === 0) void flushPendingRelaunch($)
       if (!quiet && !placedOnce && frame % 24 === 0) void openPane($)
       if (quiet || !paneOpen || away) return
       // La solapa MODELOS no se mueve: sólo se redibuja cuando cambia algo.
@@ -5008,13 +5014,14 @@ export const promptDraft = (screen: string) => {
   const text = line.split('│')[0]!.replace(/\xa0/g, ' ').trim().slice(1).trim()
   return text.startsWith('Try "') ? '' : text
 }
-// Corre suelto (setsid) para sobrevivir al /exit: espera hasta 10 s a que el pane vuelva a la
-// shell y recién ahí tipea el comando. Si Claude no salió, no hace nada. Con 'hc' de 3er argumento
-// es una terminal de la Herdr app (herdr-core): ahí no existe `herdr pane`, se usa `hc`.
+// Corre suelto (setsid) para sobrevivir al /exit: espera mientras claude siga vivo (sin tope fijo
+// de 10 s, por si quedó un turno encolado antes del /exit) y apenas el pane vuelve a la shell tipea
+// el comando. Si el pane desaparece o falla 10 s seguidos sin ver claude ni shell, sale sin tocar nada.
+// Con 'hc' de 3er argumento es una terminal de la Herdr app (herdr-core): usa `hc`.
 const RELAUNCH_PY = `import json,subprocess,sys,time
 pane,cmd=sys.argv[1],sys.argv[2]
 hc=sys.argv[3:]==['hc']
-def shell():
+def state():
     try:
         if hc:
             r=subprocess.run(['hc','get',pane,'--json'],capture_output=True,text=True,timeout=5)
@@ -5022,14 +5029,21 @@ def shell():
         else:
             r=subprocess.run(['herdr','pane','process-info','--pane',pane],capture_output=True,text=True,timeout=5)
             ps=json.loads(r.stdout)['result']['process_info']['foreground_processes']
-        return bool(ps) and all(p.get('name') in ('fish','bash','zsh','sh') for p in ps)
+        if bool(ps) and all(p.get('name') in ('fish','bash','zsh','sh') for p in ps):
+            return 'shell'
+        if any(p.get('name')=='claude' for p in ps):
+            return 'claude'
+        return 'other'
     except Exception:
-        return False
-for _ in range(40):
+        return 'err'
+idle=0
+while idle<40:
     time.sleep(0.25)
-    if shell():
+    st=state()
+    if st=='shell':
         subprocess.run(['hc','send',pane,cmd] if hc else ['herdr','pane','run',pane,cmd],capture_output=True,timeout=10)
         break
+    idle=0 if st=='claude' else idle+1
 `
 // Dónde guarda Claude Code el transcript: projects/<cwd con todo lo no alfanumérico -> '-'>/<sid>.jsonl
 export const transcriptPath = (base: string, cwd: string, sid: string) => `${base}/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sid}.jsonl`
@@ -5126,6 +5140,8 @@ let mdlPrevModel = ''
 let mdlGen = 0
 type PendingRelaunch = { kind: 'model' | 'account'; id: string; acctId?: string; label: string }
 let pendingRelaunch: PendingRelaunch | undefined
+let pendingWait: '' | 'abort' | 'draft' = ''
+let flushBusy = false
 let mdlSig = ''
 let directEmail = ''
 let ctxEnv = ''
@@ -5330,74 +5346,91 @@ async function restoreSettingsModel($: any, sp: string, prev: { ok: boolean; mod
   } catch {}
 }
 
-async function applyEffort($: any, id: string) {
+function applyEffort($: any, id: string) {
   effortPick = effortPick === id ? undefined : id
   setEffort(effortPick || settingsEffort || effort)
-  const target = effortPick || settingsEffort || 'auto'
-  const gen = ++effortGen
-  effortPending = working || !!(paneId || hcId)
+  // No mandamos /effort: ese comando pisa effortLevel global en ~/.claude/settings.json y rompe
+  // desfijar. Con turno en curso, turn.step aplica el pick desde el próximo pedido al modelo.
+  effortPending = working && !!effortPick
   $.ui.invalidate('ui.render')
   void savePrefs($, { effort: effortPick ?? null })
-  if (working) {
-    // Con turno en curso: turn.step aplica el effort elegido desde el próximo pedido al modelo
-    // y $.command.run(/effort) lo sincroniza en la sesión (se encola mientras hay turno).
-    await $.command.run({ command: 'effort', args: target }).catch(() => undefined)
-    if (gen === effortGen && effortPending) {
-      effortPending = false
-      $.ui.invalidate('ui.render')
-    }
-    return
-  }
-  if (paneId || hcId) {
-    // En reposo dentro de herdr: tipea /effort en el pane si el prompt está vacío (sin pisar borradores).
-    await sendPaneSlash($, `/effort ${target}`)
-    if (gen === effortGen && effortPending) {
-      effortPending = false
-      $.ui.invalidate('ui.render')
-    }
-  }
+}
+
+function clearHotModel() {
+  mdlGen++
+  if (mdlPending && mdlPrevModel) model = mdlPrevModel
+  mdlPending = ''
+  mdlStepOverride = ''
+  mdlPrevModel = ''
 }
 
 function cancelPendingRelaunch($: any) {
   if (!pendingRelaunch) return
   const wasAcct = pendingRelaunch.kind === 'account'
   pendingRelaunch = undefined
+  pendingWait = ''
   if (wasAcct) acctNote = ''
   else mdlNote = ''
   $.ui.invalidate('ui.render')
 }
 
 async function flushPendingRelaunch($: any) {
-  if (working || !pendingRelaunch) return
+  if (flushBusy || working || !pendingRelaunch) return
   const job = pendingRelaunch
-  pendingRelaunch = undefined
-  if (job.kind === 'account') {
-    await relaunchHere($, job.id)
-    acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`
-    $.ui.invalidate('ui.render')
-  } else {
-    await relaunchHere($, job.id)
+  flushBusy = true
+  try {
+    await relaunchHere($, job.id, job)
+    if (job.kind === 'account') {
+      acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`
+      $.ui.invalidate('ui.render')
+    }
+  } finally {
+    flushBusy = false
   }
 }
 
 // Cambia el modelo en el mismo pane: cierra este Claude (/exit) y un ayudante suelto retoma la
 // misma conversación ahí con el modelo nuevo. Con turno en curso se encola para el fin del turno.
-async function relaunchHere($: any, id: string) {
+async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   mdlNoteFor = id
   const say = (s: string) => ((mdlNote = s), $.ui.invalidate('ui.render'))
   // En la Herdr app no hay HERDR_PANE_ID: la terminal es la de HC_TERMINAL_ID y se maneja con `hc`.
   const app = !paneId && !!hcId
   const term = paneId || hcId
-  if (!term) return say('⚠ sólo se puede dentro de herdr')
+  if (!term) {
+    if (queued && pendingRelaunch === queued) ((pendingRelaunch = undefined), (pendingWait = ''))
+    return say('⚠ sólo se puede dentro de herdr')
+  }
   if (working) {
-    pendingRelaunch = { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo' }
+    clearHotModel()
+    if (!queued) {
+      if (pendingRelaunch?.kind === 'account') acctNote = ''
+      pendingRelaunch = { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo' }
+    }
+    pendingWait = ''
     mdlPick = ''
     return say('se aplica al terminar el turno (pendiente)')
   }
-  pendingRelaunch = undefined
+  if (!queued) {
+    clearHotModel()
+    if (pendingRelaunch?.kind === 'account') acctNote = ''
+    pendingRelaunch = undefined
+    pendingWait = ''
+  }
   const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
   const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
-  if (promptDraft(String(screen))) return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
+  if (queued && pendingRelaunch !== queued) return
+  if (working) {
+    pendingWait = ''
+    return say('se aplica al terminar el turno (pendiente)')
+  }
+  if (promptDraft(String(screen))) {
+    if (queued) {
+      pendingWait = 'draft'
+      return say('tenés texto en el prompt: sigue pendiente hasta el próximo reposo')
+    }
+    return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
+  }
   let cl: any
   if (app) {
     const r = await $.process.run(['hc', 'get', hcId, '--json'], { timeoutMs: 5000 }).catch(() => undefined)
@@ -5410,15 +5443,37 @@ async function relaunchHere($: any, id: string) {
     cl = (info?.process_info?.foreground_processes || []).find((p: any) => p?.name === 'claude')
   }
   const { cmd, hasTranscript } = await launchPlan($, id, false, cl?.argv ? keepFlags(cl.argv) : '')
-  if (!cmd || !cwdNow) return say('⚠ no sé el id o la carpeta de esta sesión')
+  if (queued && pendingRelaunch !== queued) return
+  // Re-chequear `working` justo antes de lanzar el ayudante: si arrancó otro turno en el medio,
+  // conservamos el pendiente para el próximo turn.complete y no lanzamos nada.
+  if (working) {
+    pendingWait = ''
+    return say('se aplica al terminar el turno (pendiente)')
+  }
+  if (!cmd || !cwdNow) {
+    if (queued && pendingRelaunch === queued) ((pendingRelaunch = undefined), (pendingWait = ''))
+    return say('⚠ no sé el id o la carpeta de esta sesión')
+  }
   const run = await $.process
     .run(['sh', '-c', 'setsid -f python3 -c "$0" "$@" >/dev/null 2>&1 </dev/null', RELAUNCH_PY, term, cmd, ...(app ? ['hc'] : [])], { timeoutMs: 5000 })
     .catch(() => undefined)
-  if (run?.exitCode !== 0) return say('⚠ no pude lanzar el ayudante: quedó como estaba')
+  if (run?.exitCode !== 0) {
+    if (queued && pendingRelaunch === queued) ((pendingRelaunch = undefined), (pendingWait = ''))
+    return say('⚠ no pude lanzar el ayudante: quedó como estaba')
+  }
+  if (queued && pendingRelaunch === queued) ((pendingRelaunch = undefined), (pendingWait = ''))
   say(hasTranscript ? 'cerrando y reabriendo acá…' : 'cerrando y abriendo acá (sesión nueva: esta todavía no tiene historial)…')
-  // Si este proceso sigue vivo pasados los 10 s del ayudante, el /exit no llegó.
-  setTimeout(() => say('⚠ el /exit no llegó en 10 s: quedó como estaba'), 11000)
-  await $.command.run({ command: 'exit' }).catch((err: any) => say('⚠ no pude cerrar: ' + clip(String(err?.message || err), 50)))
+  const closing = mdlNote
+  setTimeout(() => {
+    if (mdlNote === closing) say('esperando que cierre Claude para reabrir…')
+  }, 11000)
+  await $.command.run({ command: 'exit' }).catch((err: any) => {
+    if (queued && !pendingRelaunch) {
+      pendingRelaunch = queued
+      pendingWait = 'abort'
+    }
+    say('⚠ no pude cerrar' + (queued ? ' (sigue pendiente): ' : ': ') + clip(String(err?.message || err), 50))
+  })
 }
 
 async function relaunchWith($: any, id: string) {
@@ -5443,6 +5498,12 @@ async function useHere($: any, id: string) {
   const sp = `${configDir || home + '/.claude'}/settings.json`
   const base = String(id).replace(/\[.*\]$/, '')
   if (working) {
+    // Gana el último: un cambio en caliente cancela cualquier reinicio encolado.
+    if (pendingRelaunch) {
+      if (pendingRelaunch.kind === 'account') acctNote = ''
+      pendingRelaunch = undefined
+      pendingWait = ''
+    }
     // Con turno en curso: turn.step aplica el nuevo modelo desde el próximo pedido al modelo,
     // y $.command.run(/model) queda encolado en Claude Code (en reposo se rechazaría).
     const gen = ++mdlGen
@@ -5459,11 +5520,16 @@ async function useHere($: any, id: string) {
       await restoreSettingsModel($, sp, prev)
       if (gen !== mdlGen) return
       const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
-      model = nowM || base
       mdlPending = ''
       mdlStepOverride = ''
       mdlPrevModel = ''
-      say(`✓ ${shortModel(id)}`)
+      if (nowM && nowM !== base) {
+        model = nowM
+        say(`⚠ el modelo siguió en ${shortModel(nowM)}`)
+      } else {
+        model = nowM || base
+        say(`✓ ${shortModel(id)}`)
+      }
     } catch (err: any) {
       if (gen !== mdlGen) return
       model = prevModel
@@ -5482,6 +5548,11 @@ async function useHere($: any, id: string) {
   if (!sent.ok) {
     if (sent.reason === 'draft') return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
     return say('⚠ no pude lanzar el envío de /model: quedó como estaba')
+  }
+  if (pendingRelaunch) {
+    if (pendingRelaunch.kind === 'account') acctNote = ''
+    pendingRelaunch = undefined
+    pendingWait = ''
   }
   const gen = ++mdlGen
   if (!mdlPending) mdlPrevModel = model
@@ -6583,14 +6654,15 @@ export function register(on: any) {
     if (!e.agentId) {
       const patch: any = {}
       let changed = false
-      if (effortPick) {
+      // Sólo reescribimos effort en modelos que lo soportan (cuando e.effort viene presente).
+      if (effortPick && e.effort !== undefined) {
         patch.effort = effortPick
         changed = true
         if (effortPending) {
           effortPending = false
           $.ui.invalidate('ui.render')
         }
-      } else if (e.effort !== undefined && e.effort !== effort) {
+      } else if (!effortPick && e.effort !== undefined && e.effort !== effort) {
         setEffort(e.effort)
         $.ui.invalidate('ui.render')
       }
@@ -6617,7 +6689,18 @@ export function register(on: any) {
     }
     working = false
     activity = undefined
-    if (pendingRelaunch) setTimeout(() => void flushPendingRelaunch($), 0)
+    if (effortPending) effortPending = false
+    if (pendingRelaunch) {
+      if (e.isAborted) {
+        pendingWait = 'abort'
+        const msg = 'turno cortado: sigue pendiente hasta el próximo reposo'
+        if (pendingRelaunch.kind === 'account') acctNote = `${acctName(pendingRelaunch.acctId!)}: ${msg}`
+        else ((mdlNoteFor = pendingRelaunch.id), (mdlNote = msg))
+      } else {
+        pendingWait = ''
+        setTimeout(() => void flushPendingRelaunch($), 0)
+      }
+    }
     const took = now() - turnStart
     if (!e.isAborted && took > LONG_TURN_MS && !quiet) {
       const msg = `${project || 'Claude'} · ${mmss(took)}${unverified.size ? ` · ⚠ ${unverified.size} sin verificar` : ''}`
@@ -6858,7 +6941,7 @@ export function register(on: any) {
         for (const a of acctOptions(acctNow(), mdl.ids)) opts.push(Button({ key: 'band-go-' + a.id, label: `${acctName(a.id)} · ${a.tag}`, plain: true, onPress: () => void switchAccount($, a.id) }))
         if (acctNote) opts.push(Text({ color: C.amber, children: ['  ' + acctNote] }))
         rows.push(Box({ key: 'band-menu', flexDirection: 'row', children: opts }))
-      } else if (acctNow() && acctNote) {
+      } else if (acctNow() && acctNote && (pendingRelaunch?.kind === 'account' || acctNote.includes('pendiente'))) {
         rows.push(Box({ key: 'band-note', flexDirection: 'row', children: [Text({ color: C.amber, children: ['  ' + acctNote] })] }))
       }
       return Box({ flexDirection: 'column', children: [...rows, rest] })
