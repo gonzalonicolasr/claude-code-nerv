@@ -156,6 +156,8 @@ let lastContent = 0
 let ramTotal = ''
 let effort: string | number | undefined
 let effortPick: string | undefined
+let effortPending = false
+let effortGen = 0
 let settingsEffort = ''
 let effortFrom = 0
 let effortAt = 0
@@ -622,10 +624,12 @@ async function loadEmails($: any) {
   }
 }
 
-async function switchAccount($: any, id: string) {
-  // En el mismo pane y la misma conversación: cierra este Claude y lo retoma ahí con la otra cuenta.
-  acctNote = working ? 'esperá a que termine el turno' : (!paneId && !hcId) || !sessionId ? 'sólo se puede dentro de herdr' : ''
+async function switchAccount($: any, id: string, fromCmd = false) {
+  // En el mismo pane y la misma conversación: cierra este Claude y lo retoma ahí con la otra cuenta
+  // (o aplica en caliente por /model si ya estamos en el CPAM y pasamos a otro prefijo CPAM).
   const cpam = ACCOUNTS.some((a) => a.id === id && !a.conf)
+  const hotCpam = mdlCpam && cpam && working
+  acctNote = !hotCpam && ((!paneId && !hcId) || !sessionId) ? 'sólo se puede dentro de herdr' : ''
   if (!acctNote && cpam && !mdl.ids.length) await refreshModels($, true)
   let target = cpam ? cpamPick(mdl.ids, id, model) : ''
   if (!acctNote && cpam && !target) {
@@ -634,8 +638,27 @@ async function switchAccount($: any, id: string) {
   }
   if (!acctNote && cpam && !target) acctNote = mdl.ids.length ? `el CPAM no expone ${id}/ — falta el prefix` : mdl.err || 'el CPAM no respondió'
   if (!acctNote) {
-    await relaunchHere($, target)
-    acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+    if (hotCpam) {
+      acctMenu = false
+      acctNote = `${acctName(id)}: cambiando (pendiente)…`
+      $.ui.invalidate('ui.render')
+      const runHot = async () => {
+        await useHere($, target)
+        acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+        $.ui.invalidate('ui.render')
+      }
+      // Dentro de un hook `command.run` (/nerv cuenta), llamar a `$.command.run` rechaza por deadlock:
+      // se suelta en el próximo tick, cuando /nerv ya volvió.
+      if (fromCmd) setTimeout(() => void runHot(), 0)
+      else await runHot()
+    } else if (working) {
+      pendingRelaunch = { kind: 'account', id: target, acctId: id, label: acctName(id) }
+      acctMenu = false
+      acctNote = `${acctName(id)}: se aplica al terminar el turno (pendiente)`
+    } else {
+      await relaunchHere($, target)
+      acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+    }
   }
   $.ui.invalidate('ui.render')
 }
@@ -660,7 +683,7 @@ async function refreshLocal($: any) {
   const cwd = await $.session.cwd().catch(() => '')
   cwdNow = cwd
   project = base(cwd)
-  model = await $.session.model().catch(() => model)
+  if (!mdlPending) model = await $.session.model().catch(() => model)
   const b = await $.process.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeoutMs: 5000 }).catch(() => undefined)
   branch = b?.exitCode === 0 ? b.stdout.trim() : ''
   const tl = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd, timeoutMs: 5000 }).catch(() => undefined)
@@ -3189,13 +3212,32 @@ function draw($: any, e: any) {
         : t([span(name.padEnd(6), C.muted), span('┈'.repeat(gw), C.dim), span(typeof p === 'number' ? ` ${Math.round(p)}%`.padStart(5) : '   –', C.text)])
     const acctRows: any[] = []
     if (acctNow()) {
-      acctRows.push(kvBtn([span('CUENTA ', C.muted), span(clip(acctName(acctNow()), w - 18), C.text, { bold: true })], Button({ key: 'acct-menu', label: acctMenu ? '▴' : 'cambiar ▾', plain: true, dimColor: !acctMenu, onPress: () => acctToggle($) })))
+      const pendAcct = pendingRelaunch?.kind === 'account' ? pendingRelaunch.acctId : undefined
+      acctRows.push(
+        kvBtn(
+          [span('CUENTA ', C.muted), span(clip(acctName(pendAcct || acctNow()), w - (pendAcct ? 28 : 18)), pendAcct ? C.amber : C.text, { bold: true }), ...(pendAcct ? [span(' pendiente', C.amber)] : [])],
+          pendAcct
+            ? Button({ key: 'acct-cancel-pend', label: '✕ cancelar', plain: true, onPress: () => cancelPendingRelaunch($) })
+            : Button({ key: 'acct-menu', label: acctMenu ? '▴' : 'cambiar ▾', plain: true, dimColor: !acctMenu, onPress: () => acctToggle($) }),
+        ),
+      )
       if (acctMenu)
         for (const a of acctOptions(acctNow(), mdl.ids))
           acctRows.push(Box({ key: 'acct-' + a.id, flexDirection: 'row', children: [t([span('  → ', C.dim)]), Button({ key: 'acct-go-' + a.id, label: `${acctName(a.id)} · ${a.tag}`, plain: true, onPress: () => void switchAccount($, a.id) })] }))
-      if (acctNote) acctRows.push(t([span('  ' + acctNote, C.amber)]))
+      if (acctNote) acctRows.push(t([span('  ' + acctNote, C.amber)], C.amber, { wrap: 'wrap' }))
     }
-    const syncRows = [...acctRows, t([span('PILOT ', C.muted), span(clip(model || '?', w - 6), C.text, { bold: true })]), gauge('SYNC', ctx), gauge('5H', five), gauge('7D', seven)]
+    const pilotPend = pendingRelaunch?.kind === 'model' ? pendingRelaunch.label : mdlPending ? shortModel(mdlPending) : ''
+    const syncRows = [
+      ...acctRows,
+      t([
+        span('PILOT ', C.muted),
+        span(clip(pilotPend || model || '?', w - (pilotPend ? 17 : 6)), pilotPend ? C.amber : C.text, { bold: true }),
+        ...(pilotPend ? [span(' pendiente', C.amber)] : []),
+      ]),
+      gauge('SYNC', ctx),
+      gauge('5H', five),
+      gauge('7D', seven),
+    ]
     if (typeof usage?.cost?.usd === 'number') syncRows.push(t([span('COSTO ', C.muted), span(`US$ ${usage.cost.usd.toFixed(2)}`, C.text)]))
     if (alert) {
       const rem = remaining()
@@ -3918,12 +3960,7 @@ function draw($: any, e: any) {
                 label: short[i],
                 plain: true,
                 dimColor: i !== lvl - 1,
-                onPress: () => {
-                  effortPick = effortPick === x.id ? undefined : x.id
-                  setEffort(effortPick || settingsEffort || effort)
-                  $.ui.invalidate('ui.render')
-                  void savePrefs($, { effort: effortPick ?? null })
-                },
+                onPress: () => void applyEffort($, x.id),
               }),
             ],
           }),
@@ -3940,6 +3977,7 @@ function draw($: any, e: any) {
           span('EFFORT ', C.muted, { bold: true }),
           lvl ? span(` ${effortName()} `, ink, { bold: true, backgroundColor: hot ? C.pink : hue }) : span('sin dato', C.dim),
           ...(effortPick ? [span(' fijado', C.muted)] : []),
+          ...(effortPending ? [span(effortPick ? ' · pendiente' : ' pendiente', C.amber)] : []),
         ]),
         t([span(lvl ? '▰'.repeat(lvl) : '', hue), span('▱'.repeat(5 - lvl), C.dim), span(lvl === 5 ? ' OVERDRIVE' : ` ${lvl}/5`, lvl === 5 ? hue : C.dim, { bold: lvl === 5 })]),
       ],
@@ -3950,7 +3988,8 @@ function draw($: any, e: any) {
     foot.push(pickRow(effortGeom(cols).step, 3))
   }
   if (compact) {
-    const label = t([span('◆ ', hue), span('EFFORT ', C.muted, { bold: true }), lvl ? span(` ${effortName()} `, ink, { bold: true, backgroundColor: hue }) : span('–', C.dim), span(effortPick ? ' fijado ' : ' ', C.muted)])
+    const tag = effortPick && effortPending ? ' fijado·pendiente ' : effortPick ? ' fijado ' : effortPending ? ' pendiente ' : ' '
+    const label = t([span('◆ ', hue), span('EFFORT ', C.muted, { bold: true }), lvl ? span(` ${effortName()} `, ink, { bold: true, backgroundColor: hue }) : span('–', C.dim), span(tag, effortPending ? C.amber : C.muted)])
     foot.splice(1, foot.length, ...(narrow ? [Box({ flexDirection: 'row', children: [t([span('◆ ', hue)]), pickRow(Math.floor((cols - 3) / 5), 0)] })] : [Box({ flexDirection: 'row', children: [label, pickRow(6, 1)] })]))
   }
   const rows = e.props.scroll?.bodyRows || 0
@@ -5081,6 +5120,12 @@ let mdlPick = ''
 let mdlNote = ''
 // A qué modelo se refiere mdlNote: se muestra en su grupo, donde se hizo click ('' = arriba).
 let mdlNoteFor = ''
+let mdlPending = ''
+let mdlStepOverride = ''
+let mdlPrevModel = ''
+let mdlGen = 0
+type PendingRelaunch = { kind: 'model' | 'account'; id: string; acctId?: string; label: string }
+let pendingRelaunch: PendingRelaunch | undefined
 let mdlSig = ''
 let directEmail = ''
 let ctxEnv = ''
@@ -5091,14 +5136,25 @@ const statusSegs = (): StatusSeg[] => {
   const a = acctBadge({ model, cpam: mdlCpam, configDir, home, emails: mdl.emails, directEmail, auto: cpamAutoAcct(cpamAuto.files, model, cpamModelIds()) })
   const ctx = ctxGauge(usage?.context?.tokens, ctxTotal({ env: ctxEnv, window: usage?.context?.window, cpam: cpamCtx[model] }))
   const hue = ctx.level === 'hot' ? C.red : ctx.level === 'warn' ? C.amber : ctx.level === 'ok' ? C.lime : C.dim
+  const pendAcct = pendingRelaunch?.kind === 'account' ? pendingRelaunch.acctId : undefined
+  const pendMdl = pendingRelaunch?.kind === 'model' ? pendingRelaunch.label : mdlPending ? shortModel(mdlPending) : ''
   const segs: StatusSeg[] = [
     { id: 'nerv', prio: 9, parts: [['ネルフ', C.purple, true]] },
-    { id: 'acct', prio: 8, parts: [['◆ ', C.violet], [(a.warn ? '⚠ ' : '') + a.who, a.warn ? C.amber : C.text, a.warn], [' ' + a.tag, a.tag === 'CPAM' ? C.lime : C.cyan, true]] },
-    { id: 'model', prio: 6, parts: [[shortModel(model), C.text, true]] },
+    {
+      id: 'acct',
+      prio: 8,
+      parts: [
+        ['◆ ', C.violet],
+        [(a.warn ? '⚠ ' : '') + a.who, a.warn ? C.amber : C.text, a.warn],
+        [' ' + a.tag, a.tag === 'CPAM' ? C.lime : C.cyan, true],
+        ...(pendAcct ? [[` →${acctName(pendAcct)} pendiente`, C.amber] as [string, string]] : []),
+      ],
+    },
+    { id: 'model', prio: 6, parts: [[pendMdl || shortModel(model), pendMdl ? C.amber : C.text, true], ...(pendMdl ? [[' pendiente', C.amber] as [string, string]] : [])] },
     { id: 'ctx', prio: 7, parts: [['SYNC ', C.muted], [ctx.bar + ' ', hue], [ctx.text, hue]] },
   ]
   const lvl = effortLevel()
-  if (lvl) segs.push({ id: 'effort', prio: 4, parts: [['EFFORT ', C.muted], [effortName(), hex(EFFORTS[lvl - 1].hue)]] })
+  if (lvl) segs.push({ id: 'effort', prio: 4, parts: [['EFFORT ', C.muted], [effortName(), hex(EFFORTS[lvl - 1].hue)], ...(effortPending ? [[' pendiente', C.amber] as [string, string]] : [])] })
   if (branch) segs.push({ id: 'git', prio: 3, parts: [['⎇ ' + clip(branch, 24), C.cyan], ...(gitInfo.dirty ? [[` ●${gitInfo.dirty}`, C.amber] as [string, string]] : [])] })
   const five = pct('five_hour')
   if (typeof five === 'number') segs.push({ id: 'five', prio: 2, parts: [['5H ', C.muted], [`${Math.round(five)}%`, heat(five)]] })
@@ -5185,39 +5241,45 @@ async function cpamWatch($: any) {
   if ((await cpamScan($)).sig !== mdlSig) void refreshModels($, true)
 }
 
+let mdlReq: Promise<void> | undefined
 async function refreshModels($: any, force = false) {
-  if (mdl.busy || !home || (!force && now() - mdl.at < 300000 && mdl.ids.length)) return
+  if (mdlReq) return mdlReq
+  if (!home || (!force && now() - mdl.at < 300000 && mdl.ids.length)) return
   mdl.busy = true
-  try {
-    mdlCpam = /:8317\b/.test(String((await $.env.get('ANTHROPIC_BASE_URL').catch(() => '')) || ''))
-    if (!mdl.ids.length) {
-      const cached: any = await $.store.get('mdlCache').catch(() => undefined)
-      if (cached?.ids?.length) mdl = { ...mdl, ids: cached.ids, emails: cached.emails || {}, at: cached.at || 0 }
-    }
-    const scan = await cpamScan($)
-    const r = await $.process
-      .run(['sh', '-c', `curl -s -m 8 -H "Authorization: Bearer $("$HOME/.local/bin/claude-go-key")" ${CPAM_URL}/v1/models`], { timeoutMs: 12000 })
-      .catch(() => undefined)
-    const ids = r?.exitCode === 0 ? [...new Set(((JSON.parse(r.stdout || '{}')?.data || []) as any[]).map((x) => String(x.id)).filter(Boolean))] : []
-    if (!ids.length) throw new Error('el CPAM no respondió (127.0.0.1:8317)')
-    // Etiquetas de los grupos: prefijo → email, de los json de auth del CPAM (sólo esos dos campos).
-    const emails: Record<string, string> = {}
-    for (const a of scan.auth) if (a.prefix && a.email) emails[a.prefix] = a.email
-    mdl = { ids, emails, at: now(), err: '', busy: false }
-    mdlSig = scan.sig
-    const q = ids.some((id) => id.startsWith('masia/')) ? await $.process.run(['sh', '-c', `cat "${QUOTA_CACHE}"`], { timeoutMs: 4000 }).catch(() => undefined) : undefined
+  mdlReq = (async () => {
     try {
-      mdlMasia = q?.exitCode === 0 ? masiaQuota(JSON.parse(q.stdout || '{}')) : undefined
-    } catch {
-      mdlMasia = undefined
+      mdlCpam = /:8317\b/.test(String((await $.env.get('ANTHROPIC_BASE_URL').catch(() => '')) || ''))
+      if (!mdl.ids.length) {
+        const cached: any = await $.store.get('mdlCache').catch(() => undefined)
+        if (cached?.ids?.length) mdl = { ...mdl, ids: cached.ids, emails: cached.emails || {}, at: cached.at || 0 }
+      }
+      const scan = await cpamScan($)
+      const r = await $.process
+        .run(['sh', '-c', `curl -s -m 8 -H "Authorization: Bearer $("$HOME/.local/bin/claude-go-key")" ${CPAM_URL}/v1/models`], { timeoutMs: 12000 })
+        .catch(() => undefined)
+      const ids = r?.exitCode === 0 ? [...new Set(((JSON.parse(r.stdout || '{}')?.data || []) as any[]).map((x) => String(x.id)).filter(Boolean))] : []
+      if (!ids.length) throw new Error('el CPAM no respondió (127.0.0.1:8317)')
+      // Etiquetas de los grupos: prefijo → email, de los json de auth del CPAM (sólo esos dos campos).
+      const emails: Record<string, string> = {}
+      for (const a of scan.auth) if (a.prefix && a.email) emails[a.prefix] = a.email
+      mdl = { ids, emails, at: now(), err: '', busy: false }
+      mdlSig = scan.sig
+      const q = ids.some((id) => id.startsWith('masia/')) ? await $.process.run(['sh', '-c', `cat "${QUOTA_CACHE}"`], { timeoutMs: 4000 }).catch(() => undefined) : undefined
+      try {
+        mdlMasia = q?.exitCode === 0 ? masiaQuota(JSON.parse(q.stdout || '{}')) : undefined
+      } catch {
+        mdlMasia = undefined
+      }
+      await $.store.set('mdlCache', { ids, emails, at: mdl.at }).catch(() => undefined)
+    } catch (err: any) {
+      mdl.err = clip(String(err?.message || err), 60)
+    } finally {
+      mdl.busy = false
+      mdlReq = undefined
+      $.ui.invalidate('ui.render')
     }
-    await $.store.set('mdlCache', { ids, emails, at: mdl.at }).catch(() => undefined)
-  } catch (err: any) {
-    mdl.err = clip(String(err?.message || err), 60)
-  } finally {
-    mdl.busy = false
-    $.ui.invalidate('ui.render')
-  }
+  })()
+  return mdlReq
 }
 
 async function launchPlan($: any, id: string, fork: boolean, extra = '') {
@@ -5234,16 +5296,105 @@ async function launchPlan($: any, id: string, fork: boolean, extra = '') {
   return { cmd, hasTranscript }
 }
 
+// Envía un comando slash al prompt del pane de forma desacoplada (setsid -f) sólo si no hay borrador.
+async function sendPaneSlash($: any, line: string) {
+  const app = !paneId && !!hcId
+  const term = paneId || hcId
+  if (!term) return { ok: false as const, reason: 'no-herdr' as const }
+  const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
+  const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
+  if (promptDraft(String(screen))) return { ok: false as const, reason: 'draft' as const }
+  const q = (s: string) => "'" + String(s).replace(/'/g, "'\\''") + "'"
+  const sendCmd = app ? `hc send --force ${q(term)} ${q(line)}` : `herdr pane send-text ${q(term)} ${q(line)} && herdr pane send-keys ${q(term)} enter`
+  const run = await $.process.run(['sh', '-c', 'setsid -f sh -c "$0" >/dev/null 2>&1 </dev/null', sendCmd], { timeoutMs: 5000 }).catch(() => undefined)
+  return run?.exitCode === 0 ? { ok: true as const } : { ok: false as const, reason: 'send' as const }
+}
+
+async function readSettingsModel($: any, sp: string) {
+  try {
+    return { ok: true, model: JSON.parse(String(await $.fs.read(sp)))?.model as unknown }
+  } catch {
+    return { ok: false, model: undefined }
+  }
+}
+
+async function restoreSettingsModel($: any, sp: string, prev: { ok: boolean; model: unknown }) {
+  if (!prev.ok) return
+  try {
+    const j = JSON.parse(String(await $.fs.read(sp)))
+    if (j.model !== prev.model) {
+      if (prev.model === undefined) delete j.model
+      else j.model = prev.model
+      await $.fs.write(sp, JSON.stringify(j, null, 2) + '\n')
+    }
+  } catch {}
+}
+
+async function applyEffort($: any, id: string) {
+  effortPick = effortPick === id ? undefined : id
+  setEffort(effortPick || settingsEffort || effort)
+  const target = effortPick || settingsEffort || 'auto'
+  const gen = ++effortGen
+  effortPending = working || !!(paneId || hcId)
+  $.ui.invalidate('ui.render')
+  void savePrefs($, { effort: effortPick ?? null })
+  if (working) {
+    // Con turno en curso: turn.step aplica el effort elegido desde el próximo pedido al modelo
+    // y $.command.run(/effort) lo sincroniza en la sesión (se encola mientras hay turno).
+    await $.command.run({ command: 'effort', args: target }).catch(() => undefined)
+    if (gen === effortGen && effortPending) {
+      effortPending = false
+      $.ui.invalidate('ui.render')
+    }
+    return
+  }
+  if (paneId || hcId) {
+    // En reposo dentro de herdr: tipea /effort en el pane si el prompt está vacío (sin pisar borradores).
+    await sendPaneSlash($, `/effort ${target}`)
+    if (gen === effortGen && effortPending) {
+      effortPending = false
+      $.ui.invalidate('ui.render')
+    }
+  }
+}
+
+function cancelPendingRelaunch($: any) {
+  if (!pendingRelaunch) return
+  const wasAcct = pendingRelaunch.kind === 'account'
+  pendingRelaunch = undefined
+  if (wasAcct) acctNote = ''
+  else mdlNote = ''
+  $.ui.invalidate('ui.render')
+}
+
+async function flushPendingRelaunch($: any) {
+  if (working || !pendingRelaunch) return
+  const job = pendingRelaunch
+  pendingRelaunch = undefined
+  if (job.kind === 'account') {
+    await relaunchHere($, job.id)
+    acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`
+    $.ui.invalidate('ui.render')
+  } else {
+    await relaunchHere($, job.id)
+  }
+}
+
 // Cambia el modelo en el mismo pane: cierra este Claude (/exit) y un ayudante suelto retoma la
-// misma conversación ahí con el modelo nuevo. Si el /exit no llega en 10 s, todo queda como estaba.
+// misma conversación ahí con el modelo nuevo. Con turno en curso se encola para el fin del turno.
 async function relaunchHere($: any, id: string) {
   mdlNoteFor = id
   const say = (s: string) => ((mdlNote = s), $.ui.invalidate('ui.render'))
-  if (working) return say('⚠ esperá a que termine el turno')
   // En la Herdr app no hay HERDR_PANE_ID: la terminal es la de HC_TERMINAL_ID y se maneja con `hc`.
   const app = !paneId && !!hcId
   const term = paneId || hcId
   if (!term) return say('⚠ sólo se puede dentro de herdr')
+  if (working) {
+    pendingRelaunch = { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo' }
+    mdlPick = ''
+    return say('se aplica al terminar el turno (pendiente)')
+  }
+  pendingRelaunch = undefined
   const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
   const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
   if (promptDraft(String(screen))) return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
@@ -5289,60 +5440,72 @@ async function relaunchWith($: any, id: string) {
 async function useHere($: any, id: string) {
   mdlNoteFor = id
   const say = (s: string) => ((mdlNote = s), $.ui.invalidate('ui.render'))
-  if (working) return say('⚠ esperá a que termine el turno')
-  // `$.command.run` se rechaza con la sesión parada ("the session was stopped and nobody has sent
-  // in"): un /model encolado necesita un turno del que colgarse y en reposo no hay. Se tipea /model
-  // en el prompt del pane (eso SÍ "manda input"), igual que "cambiar acá" manda sus comandos.
-  // En la Herdr app no hay HERDR_PANE_ID: la terminal es la de HC_TERMINAL_ID y se maneja con `hc`.
-  const app = !paneId && !!hcId
-  const term = paneId || hcId
-  if (!term) return say('⚠ sólo se puede dentro de herdr')
-  const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
-  const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
-  // Tipear /model pega en el prompt: si hay un borrador a medio escribir, no lo pisamos.
-  if (promptDraft(String(screen))) return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
-  // /model además guarda el id como default de TODAS las sesiones nuevas; un id del CPAM ahí
-  // rompe las sesiones directas a Anthropic, así que después se devuelve el default que había.
   const sp = `${configDir || home + '/.claude'}/settings.json`
-  const prevOf = (txt: unknown) => {
-    try {
-      return { ok: true, model: JSON.parse(String(txt))?.model as unknown }
-    } catch {
-      return { ok: false, model: undefined }
-    }
-  }
-  const prev = prevOf(await $.fs.read(sp).catch(() => undefined))
-  // El /model se manda DESACOPLADO (setsid -f): tipeándolo desde el propio hook, `hc send` espera
-  // al loop de Claude —que está corriendo este hook— y se cuelga hasta el timeout, aunque el /model
-  // igual se entregue; así el panel decía "no pude mandar" con el cambio YA hecho. Soltándolo, el
-  // hook vuelve, el loop se libera y el ayudante entrega el /model. `--force` porque `hc send` si no
-  // rechaza un programa "blocked" (Claude en su prompt lo está).
-  const q = (s: string) => "'" + String(s).replace(/'/g, "'\\''") + "'"
-  const sendCmd = app ? `hc send --force ${q(term)} ${q('/model ' + id)}` : `herdr pane send-text ${q(term)} ${q('/model ' + id)} && herdr pane send-keys ${q(term)} enter`
-  const run = await $.process.run(['sh', '-c', 'setsid -f sh -c "$0" >/dev/null 2>&1 </dev/null', sendCmd], { timeoutMs: 5000 }).catch(() => undefined)
-  if (run?.exitCode !== 0) return say('⚠ no pude lanzar el envío de /model: quedó como estaba')
-  say(`cambiando a ${mdlSplit(id).name}…`)
-  mdlPick = ''
-  // /model corre recién cuando este hook vuelve. Un loop diferido confirma leyendo el modelo y
-  // devuelve el default que /model guarda (un id del CPAM ahí rompe las sesiones directas a Anthropic).
   const base = String(id).replace(/\[.*\]$/, '')
+  if (working) {
+    // Con turno en curso: turn.step aplica el nuevo modelo desde el próximo pedido al modelo,
+    // y $.command.run(/model) queda encolado en Claude Code (en reposo se rechazaría).
+    const gen = ++mdlGen
+    if (!mdlPending) mdlPrevModel = model
+    const prevModel = mdlPrevModel
+    mdlPending = id
+    mdlStepOverride = id
+    model = base
+    mdlPick = ''
+    say(`cambiando a ${mdlSplit(id).name} (pendiente)…`)
+    const prev = await readSettingsModel($, sp)
+    try {
+      await $.command.run({ command: 'model', args: id })
+      await restoreSettingsModel($, sp, prev)
+      if (gen !== mdlGen) return
+      const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
+      model = nowM || base
+      mdlPending = ''
+      mdlStepOverride = ''
+      mdlPrevModel = ''
+      say(`✓ ${shortModel(id)}`)
+    } catch (err: any) {
+      if (gen !== mdlGen) return
+      model = prevModel
+      mdlPending = ''
+      mdlStepOverride = ''
+      mdlPrevModel = ''
+      say('⚠ ' + clip(String(err?.message || err), 60))
+    }
+    return
+  }
+  // En reposo `$.command.run` se rechaza ("the session was stopped and nobody has sent in"):
+  // se tipea /model en el prompt del pane desacoplado (setsid -f) y luego se restaura settings.json.
+  if (!paneId && !hcId) return say('⚠ sólo se puede dentro de herdr')
+  const prev = await readSettingsModel($, sp)
+  const sent = await sendPaneSlash($, '/model ' + id)
+  if (!sent.ok) {
+    if (sent.reason === 'draft') return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
+    return say('⚠ no pude lanzar el envío de /model: quedó como estaba')
+  }
+  const gen = ++mdlGen
+  if (!mdlPending) mdlPrevModel = model
+  mdlPending = id
+  say(`cambiando a ${mdlSplit(id).name} (pendiente)…`)
+  mdlPick = ''
   let tries = 0
   const settle = async () => {
+    if (gen !== mdlGen) return
     tries++
-    if (prev.ok) {
-      try {
-        const j = JSON.parse(String(await $.fs.read(sp)))
-        if (j.model !== prev.model) {
-          if (prev.model === undefined) delete j.model
-          else j.model = prev.model
-          await $.fs.write(sp, JSON.stringify(j, null, 2) + '\n')
-        }
-      } catch {}
+    await restoreSettingsModel($, sp, prev)
+    const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
+    if (nowM === base) {
+      model = nowM
+      mdlPending = ''
+      mdlPrevModel = ''
+      return say(`✓ ${shortModel(id)}`)
     }
-    const now = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
-    if (now === base) return ((model = now), say(`✓ ${shortModel(id)}`))
     if (tries < 30) setTimeout(settle, 250)
-    else say(`se mandó /model ${mdlSplit(id).name} al prompt`)
+    else {
+      mdlPending = ''
+      mdlPrevModel = ''
+      say(`se mandó /model ${mdlSplit(id).name} al prompt`)
+    }
   }
   setTimeout(settle, 400)
 }
@@ -5353,8 +5516,14 @@ function drawModels($: any, e: any, out: any[], h: any) {
   const cur = String(model || '').replace(/\[.*\]$/, '')
   const groups = mdlFilter(mdlGroups(mdl.ids, mdl.emails), mdlQuery)
   const total = mdl.ids.length
+  const pendHead = pendingRelaunch?.kind === 'model' ? pendingRelaunch.label : mdlPending ? shortModel(mdlPending) : ''
   const head: any[] = [
-    t([span('SESIÓN ', C.muted), mdlCpam ? span('● CPAM 8317', C.lime, { bold: true }) : span('● Anthropic directo', C.cyan, { bold: true }), span('  ' + clip(cur || '—', w - 30), C.text)]),
+    t([
+      span('SESIÓN ', C.muted),
+      mdlCpam ? span('● CPAM 8317', C.lime, { bold: true }) : span('● Anthropic directo', C.cyan, { bold: true }),
+      span('  ' + clip(pendHead || cur || '—', w - (pendHead ? 36 : 30)), pendHead ? C.amber : C.text),
+      ...(pendHead ? [span(' pendiente', C.amber)] : []),
+    ]),
     t([span(mdl.err ? '✖ ' + mdl.err : mdl.busy && !total ? 'leyendo el CPAM…' : `${total} modelos · ${mdl.at ? 'leído ' + ago(now() - mdl.at) : ''}`, mdl.err ? C.red : C.muted)]),
     Box({
       key: 'mdl-q-row',
@@ -5401,10 +5570,12 @@ function drawModels($: any, e: any, out: any[], h: any) {
               chip('mdl-back-tab', '⧉ en tab nueva', true, C.chipDim, () => void relaunchWith($, '')),
             ]
           : []),
+        ...(pendingRelaunch ? [chip('mdl-cancel-pend', '✕ cancelar pendiente', true, C.amber, () => cancelPendingRelaunch($))] : []),
       ],
     }),
   ]
-  const note = () => t([span(mdlNote, mdlNote.startsWith('✓') ? C.lime : mdlNote.startsWith('⚠') || mdlNote.startsWith('✖') ? C.amber : C.muted)], undefined, { wrap: 'wrap' })
+  const noteColor = mdlNote.startsWith('✓') ? C.lime : mdlNote.startsWith('⚠') || mdlNote.startsWith('✖') || mdlNote.includes('pendiente') ? C.amber : C.muted
+  const note = () => t([span(mdlNote, noteColor)], undefined, { wrap: 'wrap' })
   // El resultado se muestra donde se hizo click: arriba sólo lo de "volver a Anthropic".
   const noteIn = (ids: readonly string[]) => !!mdlNote && !!mdlNoteFor && ids.includes(mdlNoteFor)
   if (mdlNote && !noteIn(mdl.ids)) head.push(note())
@@ -5460,13 +5631,14 @@ function drawModels($: any, e: any, out: any[], h: any) {
           flexWrap: 'wrap',
           columnGap: 1,
           children: g.models.map((id) => {
-            const on = id === cur
+            const pend = id === mdlPending || (pendingRelaunch?.kind === 'model' && pendingRelaunch.id === id)
+            const on = id === cur || pend
             const off = !!mdlDim(id)
             return Box({
               key: 'mdlbox-' + id,
               backgroundColor: mdlPick === id ? C.tabBg : undefined,
               // Tocar de nuevo el elegido lo suelta.
-              children: [Button({ key: 'mdl-' + id, label: (on ? '◆ ' : '') + mdlSplit(id).name + (MDL_BROKEN[id] ? ' ⚠' : ''), plain: true, dimColor: off && !on, onPress: () => ((mdlPick = mdlPick === id ? '' : id), (mdlNote = ''), (mdlNoteFor = ''), $.ui.invalidate('ui.render')) })],
+              children: [Button({ key: 'mdl-' + id, label: (pend ? '◌ ' : on ? '◆ ' : '') + mdlSplit(id).name + (MDL_BROKEN[id] ? ' ⚠' : ''), plain: true, dimColor: off && !on, onPress: () => ((mdlPick = mdlPick === id ? '' : id), (mdlNote = ''), (mdlNoteFor = ''), $.ui.invalidate('ui.render')) })],
             })
           }),
         }),
@@ -6303,9 +6475,10 @@ export function register(on: any) {
     if (arg.startsWith('cuenta')) {
       const id = arg.split(/\s+/)[1] || ''
       if (!acctNow()) return { text: 'esta sesión no tiene otra cuenta a la que cambiar' }
+      if (!mdl.ids.length) await refreshModels($, true)
       const opts = acctOptions(acctNow(), mdl.ids)
       if (!opts.some((x) => x.id === id)) return { text: `uso: /nerv cuenta <${opts.map((x) => x.id).join('|')}> · ahora: ${acctName(acctNow())}` }
-      await switchAccount($, id)
+      await switchAccount($, id, true)
       return { text: `NERV: ${acctNote}` }
     }
     if (arg === 'prs') {
@@ -6407,10 +6580,25 @@ export function register(on: any) {
   })
 
   on('turn.step', async function* ($: any, e: any, next: any) {
-    if (!e.agentId && effortPick && e.effort !== undefined) return yield* next({ ...e, effort: effortPick })
-    if (!e.agentId && e.effort !== undefined && e.effort !== effort) {
-      setEffort(e.effort)
-      $.ui.invalidate('ui.render')
+    if (!e.agentId) {
+      const patch: any = {}
+      let changed = false
+      if (effortPick) {
+        patch.effort = effortPick
+        changed = true
+        if (effortPending) {
+          effortPending = false
+          $.ui.invalidate('ui.render')
+        }
+      } else if (e.effort !== undefined && e.effort !== effort) {
+        setEffort(e.effort)
+        $.ui.invalidate('ui.render')
+      }
+      if (mdlStepOverride) {
+        patch.model = mdlStepOverride
+        changed = true
+      }
+      if (changed) return yield* next({ ...e, ...patch })
     }
     return yield* next(e)
   })
@@ -6429,6 +6617,7 @@ export function register(on: any) {
     }
     working = false
     activity = undefined
+    if (pendingRelaunch) setTimeout(() => void flushPendingRelaunch($), 0)
     const took = now() - turnStart
     if (!e.isAborted && took > LONG_TURN_MS && !quiet) {
       const msg = `${project || 'Claude'} · ${mmss(took)}${unverified.size ? ` · ⚠ ${unverified.size} sin verificar` : ''}`
@@ -6656,18 +6845,21 @@ export function register(on: any) {
         Text({ color: C.muted, children: [`SYNC ${ctx === undefined ? '–' : Math.round(ctx) + '%'} · 5H ${five === undefined ? '–' : Math.round(five) + '%'}`] }),
       ]
       const lvl = effortLevel()
-      if (lvl) bits.push(Text({ color: hex(EFFORTS[lvl - 1].hue), children: [` · EFFORT ${effortName()} ${'▰'.repeat(lvl)}${'▱'.repeat(5 - lvl)}`] }))
+      if (lvl) bits.push(Text({ color: hex(EFFORTS[lvl - 1].hue), children: [` · EFFORT ${effortName()} ${'▰'.repeat(lvl)}${'▱'.repeat(5 - lvl)}${effortPending ? ' pendiente' : ''}`] }))
       if (unverified.size) bits.push(Text({ color: C.amber, children: [` · ⚠ ${unverified.size} sin verificar`] }))
       if (patternBlue) bits.push(Text({ color: C.orange, children: [' · ◆ PATTERN BLUE'] }))
       bits.push(Text({ color: C.dim, children: [' · /nerv'] }))
       const top: any[] = [Text({ wrap: 'truncate', children: bits })]
-      if (acctNow()) top.push(Text({ color: C.dim, children: [' · '] }), Button({ key: 'band-acct', label: `${acctName(acctNow())} ${acctMenu ? '▴' : '▾'}`, plain: true, onPress: () => acctToggle($) }))
+      const pendAcct = pendingRelaunch?.kind === 'account' ? pendingRelaunch.acctId : undefined
+      if (acctNow()) top.push(Text({ color: C.dim, children: [' · '] }), Button({ key: 'band-acct', label: `${acctName(pendAcct || acctNow())}${pendAcct ? ' (pendiente)' : ''} ${acctMenu ? '▴' : '▾'}`, plain: true, onPress: () => acctToggle($) }))
       const rows: any[] = [Box({ key: 'band-top', flexDirection: 'row', children: top })]
       if (acctNow() && acctMenu) {
         const opts: any[] = [Text({ color: C.dim, children: ['  cambiar a → '] })]
         for (const a of acctOptions(acctNow(), mdl.ids)) opts.push(Button({ key: 'band-go-' + a.id, label: `${acctName(a.id)} · ${a.tag}`, plain: true, onPress: () => void switchAccount($, a.id) }))
         if (acctNote) opts.push(Text({ color: C.amber, children: ['  ' + acctNote] }))
         rows.push(Box({ key: 'band-menu', flexDirection: 'row', children: opts }))
+      } else if (acctNow() && acctNote) {
+        rows.push(Box({ key: 'band-note', flexDirection: 'row', children: [Text({ color: C.amber, children: ['  ' + acctNote] })] }))
       }
       return Box({ flexDirection: 'column', children: [...rows, rest] })
     } catch {
