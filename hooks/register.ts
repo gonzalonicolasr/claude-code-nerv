@@ -4957,7 +4957,7 @@ export const mdlGroups = (ids: readonly string[], emails: Record<string, string>
     const key = prefix ? 'p:' + prefix : mdlFamily(name)
     if (!by.has(key)) {
       const who = emails[prefix] ? ' · ' + emails[prefix].split('@')[0] : ''
-      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : prefix === 'masia' ? 'MásIA (trabajo)' : prefix === 'gemini-pago' ? 'Gemini API (paga · créditos Ultra)' : prefix === 'gapi' ? 'Gemini API (gratis)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
+      const label = prefix === 'nan' ? 'NaN' : prefix === 'ds' ? 'DeepSeek (API oficial)' : prefix === 'refuseless' ? 'Refuseless (abliterated)' : prefix === 'mw' ? 'MWAPI (Claude)' : prefix === 'wibond' ? 'Wibond (trabajo)' : prefix === 'masia' ? 'MásIA (trabajo)' : prefix === 'gemini-pago' ? 'Gemini API (paga)' : prefix === 'gapi' ? 'Gemini API (gratis)' : /^ag\d*$/.test(prefix) ? `Google ${prefix}${who}` : prefix ? prefix + who : FAMILY_LABEL[key] || key
       by.set(key, { key: prefix ? prefix : key, label, prefix, models: [] })
     }
     by.get(key)!.models.push(id)

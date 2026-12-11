@@ -761,7 +761,7 @@ test('MODELOS: agrupa por prefijo con etiqueta legible, NaN primero y Wibond al 
 
 test('MODELOS: las claves de la API de Gemini salen con nombre claro (paga y gratis)', () => {
   const g = mdlGroups(['gemini-pago/gemini-4-neon', 'gapi/gemini-3.5-flash-lite'])
-  expect(g.map((x) => x.label).sort()).toEqual(['Gemini API (gratis)', 'Gemini API (paga · créditos Ultra)'])
+  expect(g.map((x) => x.label).sort()).toEqual(['Gemini API (gratis)', 'Gemini API (paga)'])
   expect(mdlFilter(g, 'paga').flatMap((x) => x.models)).toEqual(['gemini-pago/gemini-4-neon'])
 })
 
