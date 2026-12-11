@@ -759,6 +759,12 @@ test('MODELOS: agrupa por prefijo con etiqueta legible, NaN primero y Wibond al 
   expect(g.find((x) => x.key === 'gpt')!.models).toEqual(['codex-auto-review', 'gpt-6-sol'])
 })
 
+test('MODELOS: las claves de la API de Gemini salen con nombre claro (paga y gratis)', () => {
+  const g = mdlGroups(['gemini-pago/gemini-4-neon', 'gapi/gemini-3.5-flash-lite'])
+  expect(g.map((x) => x.label).sort()).toEqual(['Gemini API (gratis)', 'Gemini API (paga · créditos Ultra)'])
+  expect(mdlFilter(g, 'paga').flatMap((x) => x.models)).toEqual(['gemini-pago/gemini-4-neon'])
+})
+
 test('MODELOS: el filtro busca en id y etiqueta y marca los rotos conocidos', () => {
   const g = mdlGroups(['nan/gemma4', 'nan/qwen3.6', 'ag3/claude-sonnet-4-6', 'claude-opus-5-5'], { ag3: 'gonzalonicolas.dev@gmail.com' })
   expect(mdlFilter(g, 'sonnet').map((x) => x.key)).toEqual(['ag3'])
