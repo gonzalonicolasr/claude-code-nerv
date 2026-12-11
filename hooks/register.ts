@@ -643,11 +643,15 @@ async function switchAccount($: any, id: string, fromCmd = false) {
       pendingWait = ''
       acctMenu = false
       acctNote = `${acctName(id)}: cambiando (pendiente)…`
+      const hotGen = ++mdlGen
       $.ui.invalidate('ui.render')
       const runHot = async () => {
+        if (hotGen !== mdlGen) return
         await useHere($, target)
-        acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
-        $.ui.invalidate('ui.render')
+        if (mdlNoteFor === target) {
+          acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+          $.ui.invalidate('ui.render')
+        }
       }
       // Dentro de un hook `command.run` (/nerv cuenta), llamar a `$.command.run` rechaza por deadlock:
       // se suelta en el próximo tick, cuando /nerv ya volvió.
@@ -688,7 +692,10 @@ async function refreshLocal($: any) {
   const cwd = await $.session.cwd().catch(() => '')
   cwdNow = cwd
   project = base(cwd)
-  if (!mdlPending) model = await $.session.model().catch(() => model)
+  if (!mdlPending) {
+    const m = await $.session.model().catch(() => model)
+    if (!mdlPending) model = m
+  }
   const b = await $.process.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeoutMs: 5000 }).catch(() => undefined)
   branch = b?.exitCode === 0 ? b.stdout.trim() : ''
   const tl = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd, timeoutMs: 5000 }).catch(() => undefined)
@@ -5018,7 +5025,8 @@ export const promptDraft = (screen: string) => {
 // de 10 s, por si quedó un turno encolado antes del /exit) y apenas el pane vuelve a la shell tipea
 // el comando. Si el pane desaparece o falla 10 s seguidos sin ver claude ni shell, sale sin tocar nada.
 // Con 'hc' de 3er argumento es una terminal de la Herdr app (herdr-core): usa `hc`.
-const RELAUNCH_PY = `import json,subprocess,sys,time
+const RELAUNCH_PY = `# nerv-relaunch
+import json,subprocess,sys,time
 pane,cmd=sys.argv[1],sys.argv[2]
 hc=sys.argv[3:]==['hc']
 def state():
@@ -5045,6 +5053,8 @@ while idle<40:
         break
     idle=0 if st=='claude' else idle+1
 `
+// Limpia el ayudante RELAUNCH_PY de este pane si /exit falló y el proceso nunca cerró.
+const RELAUNCH_KILL = 'for p in $(pgrep -x python3); do tr "\\0" "\\n" </proc/$p/cmdline 2>/dev/null | grep -qF "# nerv-relaunch" && tr "\\0" "\\n" </proc/$p/cmdline 2>/dev/null | grep -qx -- "$1" && kill "$p"; done; true'
 // Dónde guarda Claude Code el transcript: projects/<cwd con todo lo no alfanumérico -> '-'>/<sid>.jsonl
 export const transcriptPath = (base: string, cwd: string, sid: string) => `${base}/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sid}.jsonl`
 
@@ -5379,8 +5389,8 @@ async function flushPendingRelaunch($: any) {
   const job = pendingRelaunch
   flushBusy = true
   try {
-    await relaunchHere($, job.id, job)
-    if (job.kind === 'account') {
+    const res = await relaunchHere($, job.id, job)
+    if (res !== 'stale' && job.kind === 'account') {
       acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`
       $.ui.invalidate('ui.render')
     }
@@ -5419,7 +5429,7 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   }
   const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
   const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
-  if (queued && pendingRelaunch !== queued) return
+  if (queued && pendingRelaunch !== queued) return 'stale'
   if (working) {
     pendingWait = ''
     return say('se aplica al terminar el turno (pendiente)')
@@ -5443,7 +5453,7 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
     cl = (info?.process_info?.foreground_processes || []).find((p: any) => p?.name === 'claude')
   }
   const { cmd, hasTranscript } = await launchPlan($, id, false, cl?.argv ? keepFlags(cl.argv) : '')
-  if (queued && pendingRelaunch !== queued) return
+  if (queued && pendingRelaunch !== queued) return 'stale'
   // Re-chequear `working` justo antes de lanzar el ayudante: si arrancó otro turno en el medio,
   // conservamos el pendiente para el próximo turn.complete y no lanzamos nada.
   if (working) {
@@ -5467,7 +5477,8 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   setTimeout(() => {
     if (mdlNote === closing) say('esperando que cierre Claude para reabrir…')
   }, 11000)
-  await $.command.run({ command: 'exit' }).catch((err: any) => {
+  await $.command.run({ command: 'exit' }).catch(async (err: any) => {
+    await $.process.run(['sh', '-c', RELAUNCH_KILL, 'sh', term], { timeoutMs: 3000 }).catch(() => undefined)
     if (queued && !pendingRelaunch) {
       pendingRelaunch = queued
       pendingWait = 'abort'
@@ -5515,30 +5526,41 @@ async function useHere($: any, id: string) {
     mdlPick = ''
     say(`cambiando a ${mdlSplit(id).name} (pendiente)…`)
     const prev = await readSettingsModel($, sp)
-    try {
-      await $.command.run({ command: 'model', args: id })
-      await restoreSettingsModel($, sp, prev)
-      if (gen !== mdlGen) return
-      const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
-      mdlPending = ''
-      mdlStepOverride = ''
-      mdlPrevModel = ''
-      if (nowM && nowM !== base) {
-        model = nowM
-        say(`⚠ el modelo siguió en ${shortModel(nowM)}`)
-      } else {
-        model = nowM || base
-        say(`✓ ${shortModel(id)}`)
-      }
-    } catch (err: any) {
-      if (gen !== mdlGen) return
+    if (gen !== mdlGen) return
+    if (!working && (paneId || hcId)) {
       model = prevModel
       mdlPending = ''
       mdlStepOverride = ''
       mdlPrevModel = ''
-      say('⚠ ' + clip(String(err?.message || err), 60))
+    } else {
+      try {
+        await $.command.run({ command: 'model', args: id })
+        await restoreSettingsModel($, sp, prev)
+        if (gen !== mdlGen) return
+        const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
+        if (gen !== mdlGen) return
+        mdlPending = ''
+        mdlStepOverride = ''
+        mdlPrevModel = ''
+        if (nowM && nowM !== base) {
+          model = nowM
+          say(`⚠ el modelo siguió en ${shortModel(nowM)}`)
+        } else {
+          model = nowM || base
+          say(`✓ ${shortModel(id)}`)
+        }
+        return
+      } catch (err: any) {
+        if (gen !== mdlGen) return
+        const msg = String(err?.message || err)
+        const stopped = !working || /stopped|nobody has sent/i.test(msg)
+        model = prevModel
+        mdlPending = ''
+        mdlStepOverride = ''
+        mdlPrevModel = ''
+        if (!stopped || (!paneId && !hcId)) return say('⚠ ' + clip(msg, 60))
+      }
     }
-    return
   }
   // En reposo `$.command.run` se rechaza ("the session was stopped and nobody has sent in"):
   // se tipea /model en el prompt del pane desacoplado (setsid -f) y luego se restaura settings.json.
@@ -5565,6 +5587,7 @@ async function useHere($: any, id: string) {
     tries++
     await restoreSettingsModel($, sp, prev)
     const nowM = String(await $.session.model().catch(() => '')).replace(/\[.*\]$/, '')
+    if (gen !== mdlGen) return
     if (nowM === base) {
       model = nowM
       mdlPending = ''
@@ -6917,9 +6940,9 @@ export function register(on: any) {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($: any, e: any, next: any) => {
     if (quiet || paneOpen || e.props.hasSurvey) return next(e)
+    const rest = await next(e)
     try {
       const { Box, Text, Button } = $.ui.resolve(e)
-      const rest = await next(e)
       const ctx = usage?.context?.percent
       const five = pct('five_hour')
       const alert = battery()
@@ -6946,7 +6969,7 @@ export function register(on: any) {
       }
       return Box({ flexDirection: 'column', children: [...rows, rest] })
     } catch {
-      return next(e)
+      return rest
     }
   })
 }

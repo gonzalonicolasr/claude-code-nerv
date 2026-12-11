@@ -3982,3 +3982,179 @@ test('GANA EL ÚLTIMO (M3) y verificación real de /model (m1): cambio en calien
   expect(lied).toContain('siguió en')
   expect(lied).not.toContain('✓ deepseek-v4-pro')
 })
+
+test('REINICIO DIFERIDO: cancelar en pleno flush no revive acctNote, y si /exit falla limpia el ayudante RELAUNCH_PY', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1' })
+  mock.store(on)
+  mock.clock(on)
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.cwd', async () => ({ value: '/tmp' }))
+  on('session.model', async () => ({ value: 'claude-sonnet-5-5' }))
+  let holdRead: (() => void) | undefined
+  let shouldHold = true
+  const spawned: string[][] = []
+  const killed: string[][] = []
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models'))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'gon/claude-sonnet-5-5' }, { id: 'nan/qwen3.8-flash' }] }), stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'read') {
+      if (shouldHold) {
+        shouldHold = false
+        await new Promise<void>((res) => (holdRead = res))
+      }
+      return { value: { exitCode: 0, stdout: '❯\xa0\n', stderr: '' } }
+    }
+    if (a[0] === 'herdr' && a[2] === 'process-info')
+      return { value: { exitCode: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ name: 'claude', argv: ['claude'] }] } } }), stderr: '' } }
+    if (a.join(' ').includes('"type":"user"')) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (a[0] === 'sh' && a[2]?.startsWith('setsid')) spawned.push(a)
+    if (a[0] === 'sh' && String(a[2] || '').includes('nerv-relaunch') && String(a[2] || '').includes('kill')) killed.push(a)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('command.run', { command: 'exit' }, async () => {
+    throw new Error('exit falló')
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.turn.start({ turnId: 't1', text: 'uno' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  await $.command.run({ command: 'nerv', args: 'cuenta gon' })
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  // Termina t1 y arranca flush; mientras lee el pane, el usuario cancela el pendiente.
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 40 && !holdRead; i++) await new Promise((r) => setTimeout(r, 10))
+  await m.press({ key: 'acct-cancel-pend' })
+  holdRead!()
+  await new Promise((r) => setTimeout(r, 40))
+  expect(spawned).toEqual([])
+  const afterCancel = JSON.stringify(await m.drawn())
+  expect(afterCancel).not.toContain('pendiente')
+  expect(afterCancel).not.toContain('gon:')
+  // Ahora encola un cambio de modelo donde /exit falla: debe matar el ayudante RELAUNCH_PY huérfano.
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't2', text: 'dos' })
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-swap' })
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'fin', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 50 && !JSON.stringify(await m.drawn()).includes('no pude cerrar'); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(spawned.length).toBe(1)
+  expect(spawned[0]![3]).toContain('# nerv-relaunch')
+  expect(killed.length).toBe(1)
+  expect(killed[0]!.join(' ')).toContain('w1:p1')
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+})
+
+test('MODELOS: si el turno cierra justo antes de $.command.run(/model) cae al envío en reposo, y un click viejo no pisa al nuevo', async ($, on) => {
+  mock.env(on, { HOME: '/h', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317', HC_TERMINAL_ID: 't3h' })
+  mock.store(on)
+  mock.clock(on)
+  let modelNow = 'gon/claude-opus-5-5'
+  let holdModelCheck: (() => void) | undefined
+  let holdOnce = false
+  on('fs.read', async () => ({ value: '' }))
+  on('fs.write', async () => ({ value: undefined }))
+  on('session.model', async () => {
+    if (holdOnce) {
+      holdOnce = false
+      await new Promise<void>((res) => (holdModelCheck = res))
+      return { value: 'nan/qwen3.8-flash' }
+    }
+    return { value: modelNow }
+  })
+  const sent: string[] = []
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'hc' && a[1] === 'read') return { value: { exitCode: 0, stdout: '❯\xa0\n', stderr: '' } }
+    if (a[0] === 'sh' && String(a[2]).startsWith('setsid')) {
+      sent.push(String(a[3]))
+      const m = /\/model ([^\s']+)/.exec(String(a[3]))
+      if (m) modelNow = m[1]!
+      return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    }
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models'))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'nan/qwen3.8-flash' }, { id: 'ds/deepseek-v4-pro' }] }), stderr: '' } }
+    return { value: { exitCode: 1, stdout: '', stderr: '' } }
+  })
+  let holdCmd: ((err: Error) => void) | undefined
+  let failStopped = true
+  on('command.run', { command: 'model' }, (_$: any, e: any) => {
+    if (failStopped) {
+      failStopped = false
+      return new Promise((_res, rej) => (holdCmd = rej))
+    }
+    modelNow = e.args
+    return Promise.resolve({ text: '' })
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't1', text: 'hola' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  // Caso A: el turno termina justo cuando $.command.run(/model) rechaza por sesión parada → fallback al pane.
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-here' })
+  for (let i = 0; i < 40 && !holdCmd; i++) await new Promise((r) => setTimeout(r, 10))
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  holdCmd!(new Error('the session was stopped and nobody has sent in'))
+  for (let i = 0; i < 60 && !JSON.stringify(await m.drawn()).includes('✓ qwen3.8-flash'); i++) await new Promise((r) => setTimeout(r, 25))
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('/model nan/qwen3.8-flash')
+  expect(JSON.stringify(await m.drawn())).toContain('✓ qwen3.8-flash')
+  // Caso B: durante un nuevo turno, el primer click queda esperando session.model(); un segundo click gana y no es pisado.
+  await $.turn.start({ turnId: 't2', text: 'dos' })
+  holdOnce = true
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-here' })
+  for (let i = 0; i < 40 && !holdModelCheck; i++) await new Promise((r) => setTimeout(r, 10))
+  await m.press({ key: 'mdl-ds/deepseek-v4-pro' })
+  await m.press({ key: 'mdl-here' })
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('✓ deepseek-v4-pro'); i++) await new Promise((r) => setTimeout(r, 10))
+  holdModelCheck!()
+  await new Promise((r) => setTimeout(r, 30))
+  const finalDraw = JSON.stringify(await m.drawn())
+  expect(finalDraw).toContain('✓ deepseek-v4-pro')
+  expect(finalDraw).not.toContain('✓ qwen3.8-flash')
+})
+
+test('CUENTA en CPAM con /nerv cuenta: un cambio posterior antes del tick cancela el hotCpam diferido', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' })
+  mock.store(on)
+  mock.clock(on)
+  let modelNow = 'gon/claude-opus-5-5'
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.model', async () => ({ value: modelNow }))
+  on('session.cwd', async () => ({ value: '/h/proj' }))
+  const modelCmds: string[] = []
+  on('command.run', { command: 'model' }, async (_$: any, e: any) => {
+    modelCmds.push(e.args)
+    modelNow = e.args
+    return { text: '' }
+  })
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models'))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'gon/claude-opus-5-5' }, { id: 'priv8/claude-opus-5-5' }] }), stderr: '' } }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  await $.session.start({ cwd: '/h/proj', surface: null, isInteractive: false })
+  await $.turn.start({ turnId: 't1', text: 'hola' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  await $.command.run({ command: 'nerv', args: 'cuenta priv8' })
+  // Antes del próximo tick, el usuario decide pasar a personal (encolado al cierre del turno).
+  const r2: any = await $.command.run({ command: 'nerv', args: 'cuenta personal' })
+  expect(r2.text).toContain('se aplica al terminar el turno')
+  await new Promise((r) => setTimeout(r, 30))
+  expect(modelCmds).toEqual([])
+  const drawn = JSON.stringify(await m.drawn())
+  expect(drawn).toContain('personal')
+  expect(drawn).toContain('pendiente')
+})
