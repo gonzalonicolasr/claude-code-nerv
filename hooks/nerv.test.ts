@@ -3913,7 +3913,10 @@ test('REINICIO DIFERIDO (M1+M2): turno cortado con Esc o con borrador en el prom
   await new Promise((r) => setTimeout(r, 30))
   expect(spawned).toEqual([])
   expect(exits).toEqual([])
-  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  const afterAbort = JSON.stringify(await m.drawn())
+  expect(afterAbort).toContain('pendiente')
+  expect(afterAbort).toContain('próximo turno')
+  expect(afterAbort).not.toContain('próximo reposo')
   // M2: próximo turno termina normal pero hay borrador en el prompt → sigue pendiente con aviso.
   await $.turn.start({ turnId: 't2', text: 'dos' })
   await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
@@ -3921,9 +3924,16 @@ test('REINICIO DIFERIDO (M1+M2): turno cortado con Esc o con borrador en el prom
   expect(spawned).toEqual([])
   expect(exits).toEqual([])
   expect(JSON.stringify(await m.drawn())).toContain('pendiente')
-  // Apenas el usuario borra el borrador en reposo, el próximo tick lo aplica solo.
+  // M-a: borrar el borrador en reposo NO dispara el reinicio por timer (no debe cortar mientras el usuario edita).
   screen = '❯\xa0\n'
-  await clock.advance(2500)
+  await clock.advance(5000)
+  await new Promise((r) => setTimeout(r, 40))
+  expect(exits).toEqual([])
+  expect(spawned).toEqual([])
+  expect(JSON.stringify(await m.drawn())).toContain('pendiente')
+  // Recién al cerrar el próximo turno real sin borrador se ejecuta solo.
+  await $.turn.start({ turnId: 't3', text: 'tres' })
+  await $.turn.complete({ turnId: 't3', reason: 'answer', answer: 'listo', durationMs: 500, isAborted: false, usage: null } as any)
   for (let i = 0; i < 50 && !exits.length; i++) await new Promise((r) => setTimeout(r, 10))
   expect(exits).toEqual([1])
   expect(spawned.length).toBe(1)
@@ -4157,4 +4167,94 @@ test('CUENTA en CPAM con /nerv cuenta: un cambio posterior antes del tick cancel
   const drawn = JSON.stringify(await m.drawn())
   expect(drawn).toContain('personal')
   expect(drawn).toContain('pendiente')
+})
+
+test('REINICIO DIFERIDO (m1+m5): re-tocar tras Esc no pierde el pendiente si /exit rechaza, y /clear cancela el pendiente', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1' })
+  mock.store(on)
+  mock.clock(on)
+  let sid = 's1'
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: sid }))
+  on('session.cwd', async () => ({ value: '/tmp' }))
+  const spawned: string[][] = []
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models')) return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'nan/qwen3.8-flash' }] }), stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'read') return { value: { exitCode: 0, stdout: '❯\xa0\n', stderr: '' } }
+    if (a[0] === 'herdr' && a[2] === 'process-info')
+      return { value: { exitCode: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ name: 'claude', argv: ['claude'] }] } } }), stderr: '' } }
+    if (a.join(' ').includes('"type":"user"')) return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    if (a[0] === 'sh' && a[2]?.startsWith('setsid')) spawned.push(a)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  let failExit = true
+  const exits: number[] = []
+  on('command.run', { command: 'exit' }, async () => {
+    if (failExit) {
+      failExit = false
+      throw new Error('the session was stopped and nobody has sent input since')
+    }
+    exits.push(1)
+    return { text: '' }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', async (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: null, isInteractive: false })
+  await $.command.run({ command: 'nerv', args: 'modelos' })
+  await $.turn.start({ turnId: 't1', text: 'uno' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props: PANE_PROPS })
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-swap' })
+  // Corta con Esc → queda pendiente con pendingWait='abort'.
+  await $.turn.complete({ turnId: 't1', reason: 'aborted', answer: '', durationMs: 500, isAborted: true, usage: null } as any)
+  // m1: volver a tocar "cambiar acá" tras Esc cuando /exit rechaza NO pierde el pendiente.
+  await m.press({ key: 'mdl-nan/qwen3.8-flash' })
+  await m.press({ key: 'mdl-swap' })
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('no pude cerrar'); i++) await new Promise((r) => setTimeout(r, 10))
+  const afterRetry = JSON.stringify(await m.drawn())
+  expect(afterRetry).toContain('sigue pendiente')
+  expect(afterRetry).toContain('mdl-cancel-pend')
+  // m5: si cambia la conversación (/clear cambia session.id de s1 a s2), el próximo cierre cancela el pendiente y no reinicia.
+  spawned.length = 0
+  sid = 's2'
+  await $.turn.start({ turnId: 't2', text: 'nuevo chat' })
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'ok', durationMs: 500, isAborted: false, usage: null } as any)
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('conversación cambió'); i++) await new Promise((r) => setTimeout(r, 10))
+  expect(exits).toEqual([])
+  expect(spawned).toEqual([])
+  const afterClear = JSON.stringify(await m.drawn())
+  expect(afterClear).toContain('conversación cambió')
+  expect(afterClear).not.toContain('mdl-cancel-pend')
+})
+
+test('CUENTA en banda AbovePrompt (m2): muestra los errores ⚠ aunque el menú ya se haya cerrado', async ($, on) => {
+  mock.env(on, { HOME: '/h', HERDR_PANE_ID: 'w1:p1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8317' })
+  mock.store(on)
+  mock.clock(on)
+  on('fs.read', async () => ({ value: '' }))
+  on('session.id', async () => ({ value: 's1' }))
+  on('session.model', async () => ({ value: 'gon/claude-opus-5-5' }))
+  on('session.cwd', async () => ({ value: '/h/proj' }))
+  on('command.run', { command: 'model' }, async () => ({ text: '' }))
+  on('process.run', async (_$: any, e: any) => {
+    const a = e.argv as string[]
+    if (a[0] === 'sh' && a[2]?.includes('/v1/models'))
+      return { value: { exitCode: 0, stdout: JSON.stringify({ data: [{ id: 'gon/claude-opus-5-5' }, { id: 'priv8/claude-opus-5-5' }] }), stderr: '' } }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$: any, e: any) => ({ turnId: e.turnId }))
+  await $.session.start({ cwd: '/h/proj', surface: null, isInteractive: false })
+  await $.turn.start({ turnId: 't1', text: 'hola' })
+  const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'AbovePrompt', requestId: 'nerv', props: { hasSurvey: false } })
+  await m.press({ key: 'band-acct' })
+  for (let i = 0; i < 40 && !(await m.find({ key: 'band-go-priv8' })); i++) await new Promise((r) => setTimeout(r, 10))
+  // Al elegir priv8 en caliente, cierra el menú; /model no aplica (session.model sigue en gon/) y falla con ⚠.
+  await m.press({ key: 'band-go-priv8' })
+  for (let i = 0; i < 40 && !JSON.stringify(await m.drawn()).includes('siguió en'); i++) await new Promise((r) => setTimeout(r, 10))
+  const band = JSON.stringify(await m.drawn())
+  expect(band).toContain('⚠')
+  expect(band).toContain('siguió en')
 })

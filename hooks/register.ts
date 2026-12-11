@@ -101,6 +101,15 @@ let sessionTasks: { id: string; subject: string; status: string; blockedBy: stri
 let configDir = ''
 let acctMenu = false
 let acctNote = ''
+let acctNoteAt = 0
+const setAcctNote = ($: any, s: string) => {
+  acctNote = s
+  acctNoteAt = s ? now() : 0
+  if (s.startsWith('⚠'))
+    setTimeout(() => {
+      if (acctNote === s && now() - acctNoteAt >= 10000) $.ui.invalidate('ui.render')
+    }, 10050)
+}
 const emails: Record<string, string> = {}
 // Cuentas de una sesión con ~/.claude: personal va directo a Anthropic; las que no tienen `conf`
 // van por el CPAM con un modelo de su prefijo (gon/ = la cuenta personal de Gon por el CPAM).
@@ -610,7 +619,7 @@ const acctNow = () => acctFor({ configDir, home, cpam: mdlCpam, model })
 const acctName = (id: string) => (emails[id] || mdl.emails[id] || id).split('@')[0]
 const acctToggle = ($: any) => {
   acctMenu = !acctMenu
-  acctNote = ''
+  setAcctNote($, '')
   if (acctMenu) void refreshModels($, true)
   $.ui.invalidate('ui.render')
 }
@@ -627,29 +636,29 @@ async function switchAccount($: any, id: string, fromCmd = false) {
   // En el mismo pane y la misma conversación: cierra este Claude y lo retoma ahí con la otra cuenta
   // (o aplica en caliente por /model si ya estamos en el CPAM y pasamos a otro prefijo CPAM).
   const cpam = ACCOUNTS.some((a) => a.id === id && !a.conf)
-  acctNote = !(mdlCpam && cpam && working) && ((!paneId && !hcId) || !sessionId) ? 'sólo se puede dentro de herdr' : ''
+  setAcctNote($, !(mdlCpam && cpam && working) && ((!paneId && !hcId) || !sessionId) ? 'sólo se puede dentro de herdr' : '')
   if (!acctNote && cpam && !mdl.ids.length) await refreshModels($, true)
   let target = cpam ? cpamPick(mdl.ids, id, model) : ''
   if (!acctNote && cpam && !target) {
     await refreshModels($, true) // la lista cacheada puede ser de antes del prefix
     target = cpamPick(mdl.ids, id, model)
   }
-  if (!acctNote && cpam && !target) acctNote = mdl.ids.length ? `el CPAM no expone ${id}/ — falta el prefix` : mdl.err || 'el CPAM no respondió'
+  if (!acctNote && cpam && !target) setAcctNote($, mdl.ids.length ? `el CPAM no expone ${id}/ — falta el prefix` : mdl.err || 'el CPAM no respondió')
   const hotCpam = mdlCpam && cpam && working
-  if (!acctNote && !hotCpam && ((!paneId && !hcId) || !sessionId)) acctNote = 'sólo se puede dentro de herdr'
+  if (!acctNote && !hotCpam && ((!paneId && !hcId) || !sessionId)) setAcctNote($, 'sólo se puede dentro de herdr')
   if (!acctNote) {
     if (hotCpam) {
       pendingRelaunch = undefined
       pendingWait = ''
       acctMenu = false
-      acctNote = `${acctName(id)}: cambiando (pendiente)…`
+      setAcctNote($, `${acctName(id)}: cambiando (pendiente)…`)
       const hotGen = ++mdlGen
       $.ui.invalidate('ui.render')
       const runHot = async () => {
         if (hotGen !== mdlGen) return
         await useHere($, target)
         if (mdlNoteFor === target) {
-          acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+          setAcctNote($, mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`)
           $.ui.invalidate('ui.render')
         }
       }
@@ -660,13 +669,13 @@ async function switchAccount($: any, id: string, fromCmd = false) {
     } else if (working) {
       clearHotModel()
       if (pendingRelaunch?.kind === 'model') mdlNote = ''
-      pendingRelaunch = { kind: 'account', id: target, acctId: id, label: acctName(id) }
+      pendingRelaunch = { kind: 'account', id: target, acctId: id, label: acctName(id), sid: sessionId || undefined }
       pendingWait = ''
       acctMenu = false
-      acctNote = `${acctName(id)}: se aplica al terminar el turno (pendiente)`
+      setAcctNote($, `${acctName(id)}: se aplica al terminar el turno (pendiente)`)
     } else {
-      await relaunchHere($, target)
-      acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`
+      await relaunchHere($, target, undefined, { kind: 'account', id: target, acctId: id, label: acctName(id), sid: sessionId || undefined })
+      setAcctNote($, mdlNote.startsWith('⚠') ? mdlNote : `${acctName(id)}: ${mdlNote}`)
     }
   }
   $.ui.invalidate('ui.render')
@@ -1031,7 +1040,6 @@ function startFast($: any) {
   fast.push(
     $.clock.every(125, () => {
       frame++
-      if (!working && pendingRelaunch && pendingWait === 'draft' && frame % 16 === 0) void flushPendingRelaunch($)
       if (!quiet && !placedOnce && frame % 24 === 0) void openPane($)
       if (quiet || !paneOpen || away) return
       // La solapa MODELOS no se mueve: sólo se redibuja cuando cambia algo.
@@ -5148,7 +5156,7 @@ let mdlPending = ''
 let mdlStepOverride = ''
 let mdlPrevModel = ''
 let mdlGen = 0
-type PendingRelaunch = { kind: 'model' | 'account'; id: string; acctId?: string; label: string }
+type PendingRelaunch = { kind: 'model' | 'account'; id: string; acctId?: string; label: string; sid?: string }
 let pendingRelaunch: PendingRelaunch | undefined
 let pendingWait: '' | 'abort' | 'draft' = ''
 let flushBusy = false
@@ -5379,7 +5387,7 @@ function cancelPendingRelaunch($: any) {
   const wasAcct = pendingRelaunch.kind === 'account'
   pendingRelaunch = undefined
   pendingWait = ''
-  if (wasAcct) acctNote = ''
+  if (wasAcct) setAcctNote($, '')
   else mdlNote = ''
   $.ui.invalidate('ui.render')
 }
@@ -5391,7 +5399,7 @@ async function flushPendingRelaunch($: any) {
   try {
     const res = await relaunchHere($, job.id, job)
     if (res !== 'stale' && job.kind === 'account') {
-      acctNote = mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`
+      setAcctNote($, mdlNote.startsWith('⚠') ? mdlNote : `${acctName(job.acctId!)}: ${mdlNote}`)
       $.ui.invalidate('ui.render')
     }
   } finally {
@@ -5401,7 +5409,7 @@ async function flushPendingRelaunch($: any) {
 
 // Cambia el modelo en el mismo pane: cierra este Claude (/exit) y un ayudante suelto retoma la
 // misma conversación ahí con el modelo nuevo. Con turno en curso se encola para el fin del turno.
-async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
+async function relaunchHere($: any, id: string, queued?: PendingRelaunch, fallback?: PendingRelaunch) {
   mdlNoteFor = id
   const say = (s: string) => ((mdlNote = s), $.ui.invalidate('ui.render'))
   // En la Herdr app no hay HERDR_PANE_ID: la terminal es la de HC_TERMINAL_ID y se maneja con `hc`.
@@ -5414,18 +5422,29 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   if (working) {
     clearHotModel()
     if (!queued) {
-      if (pendingRelaunch?.kind === 'account') acctNote = ''
-      pendingRelaunch = { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo' }
+      if (pendingRelaunch?.kind === 'account') setAcctNote($, '')
+      pendingRelaunch = fallback || { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo', sid: sessionId || undefined }
     }
     pendingWait = ''
     mdlPick = ''
     return say('se aplica al terminar el turno (pendiente)')
   }
+  const afterAbort = pendingWait === 'abort'
+  const keepJob: PendingRelaunch = queued || fallback || { kind: 'model', id, label: id ? shortModel(id) : 'Anthropic directo', sid: sessionId || undefined }
   if (!queued) {
     clearHotModel()
-    if (pendingRelaunch?.kind === 'account') acctNote = ''
+    if (pendingRelaunch?.kind === 'account') setAcctNote($, '')
     pendingRelaunch = undefined
     pendingWait = ''
+  } else if (queued.sid) {
+    const curSid = (await $.session.id().catch(() => '')) || sessionId
+    if (pendingRelaunch !== queued) return 'stale'
+    if (curSid && curSid !== queued.sid) {
+      sessionId = curSid
+      pendingRelaunch = undefined
+      pendingWait = ''
+      return say('⚠ la conversación cambió (/clear o /resume): reinicio pendiente cancelado')
+    }
   }
   const read = app ? ['hc', 'read', hcId] : ['herdr', 'pane', 'read', paneId, '--source', 'visible', '--format', 'text']
   const screen = (await $.process.run(read, { timeoutMs: 5000 }).catch(() => undefined))?.stdout || ''
@@ -5437,7 +5456,7 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   if (promptDraft(String(screen))) {
     if (queued) {
       pendingWait = 'draft'
-      return say('tenés texto en el prompt: sigue pendiente hasta el próximo reposo')
+      return say('tenés texto en el prompt: sigue pendiente hasta el próximo turno')
     }
     return say('⚠ tenés texto en el prompt: mandalo o borralo y volvé a tocar')
   }
@@ -5479,11 +5498,13 @@ async function relaunchHere($: any, id: string, queued?: PendingRelaunch) {
   }, 11000)
   await $.command.run({ command: 'exit' }).catch(async (err: any) => {
     await $.process.run(['sh', '-c', RELAUNCH_KILL, 'sh', term], { timeoutMs: 3000 }).catch(() => undefined)
-    if (queued && !pendingRelaunch) {
-      pendingRelaunch = queued
+    const msg = String(err?.message || err)
+    const keep = !!queued || afterAbort || /stopped|nobody has sent/i.test(msg)
+    if (keep && !pendingRelaunch) {
+      pendingRelaunch = keepJob
       pendingWait = 'abort'
     }
-    say('⚠ no pude cerrar' + (queued ? ' (sigue pendiente): ' : ': ') + clip(String(err?.message || err), 50))
+    say('⚠ no pude cerrar' + (keep ? ' (sigue pendiente): ' : ': ') + clip(msg, 50))
   })
 }
 
@@ -5511,7 +5532,7 @@ async function useHere($: any, id: string) {
   if (working) {
     // Gana el último: un cambio en caliente cancela cualquier reinicio encolado.
     if (pendingRelaunch) {
-      if (pendingRelaunch.kind === 'account') acctNote = ''
+      if (pendingRelaunch.kind === 'account') setAcctNote($, '')
       pendingRelaunch = undefined
       pendingWait = ''
     }
@@ -5572,7 +5593,7 @@ async function useHere($: any, id: string) {
     return say('⚠ no pude lanzar el envío de /model: quedó como estaba')
   }
   if (pendingRelaunch) {
-    if (pendingRelaunch.kind === 'account') acctNote = ''
+    if (pendingRelaunch.kind === 'account') setAcctNote($, '')
     pendingRelaunch = undefined
     pendingWait = ''
   }
@@ -6669,6 +6690,7 @@ export function register(on: any) {
       working = true
       turnStart = now()
       lastProgress = now()
+      void $.session.id().then((s: string) => { if (s) sessionId = s }).catch(() => undefined)
     }
     return next(e)
   })
@@ -6716,8 +6738,8 @@ export function register(on: any) {
     if (pendingRelaunch) {
       if (e.isAborted) {
         pendingWait = 'abort'
-        const msg = 'turno cortado: sigue pendiente hasta el próximo reposo'
-        if (pendingRelaunch.kind === 'account') acctNote = `${acctName(pendingRelaunch.acctId!)}: ${msg}`
+        const msg = 'turno cortado: sigue pendiente hasta el próximo turno'
+        if (pendingRelaunch.kind === 'account') setAcctNote($, `${acctName(pendingRelaunch.acctId!)}: ${msg}`)
         else ((mdlNoteFor = pendingRelaunch.id), (mdlNote = msg))
       } else {
         pendingWait = ''
@@ -6964,7 +6986,7 @@ export function register(on: any) {
         for (const a of acctOptions(acctNow(), mdl.ids)) opts.push(Button({ key: 'band-go-' + a.id, label: `${acctName(a.id)} · ${a.tag}`, plain: true, onPress: () => void switchAccount($, a.id) }))
         if (acctNote) opts.push(Text({ color: C.amber, children: ['  ' + acctNote] }))
         rows.push(Box({ key: 'band-menu', flexDirection: 'row', children: opts }))
-      } else if (acctNow() && acctNote && (pendingRelaunch?.kind === 'account' || acctNote.includes('pendiente'))) {
+      } else if (acctNow() && acctNote && (pendingRelaunch?.kind === 'account' || acctNote.includes('pendiente') || (acctNote.startsWith('⚠') && now() - acctNoteAt < 10000))) {
         rows.push(Box({ key: 'band-note', flexDirection: 'row', children: [Text({ color: C.amber, children: ['  ' + acctNote] })] }))
       }
       return Box({ flexDirection: 'column', children: [...rows, rest] })
