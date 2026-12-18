@@ -211,7 +211,7 @@ let ytDraft = ''
 let ytVolDraft: string | undefined
 let ytVolKey = 0
 const ytThumb: Record<string, string> = {}
-const ytThumbPath = (id: string) => `${home}/.cache/nerv/yt/${id}.png`
+const ytThumbPath = (id: string) => `${home}/.cache/nerv/yt/${id}-640.png`
 let ytRecent: string[] = []
 const ytSock = () => `${runDir}/nerv-yt.sock`
 const YT_COOKIES = 'chrome+gnomekeyring:Default'
@@ -3466,23 +3466,16 @@ function draw($: any, e: any) {
     const nowRows: any[] = []
     if (n) {
       if (cur?.id) void ytThumbFor($, cur.id)
-      const thumbSrc = Image && cur?.id && ytThumb[cur.id] === 'ok' && w >= 34 ? imgSource($, ytThumbPath(cur.id)) : undefined
-      const thumb = !!thumbSrc
-      const tw = thumb ? w - 17 : w - 2
+      const thumbSrc = Image && cur?.id && ytThumb[cur.id] === 'ok' && w >= 20 ? imgSource($, ytThumbPath(cur.id)) : undefined
+      const tw = w - 2
+      // La imagen del video va sola, a todo el ancho de la tarjeta (16:9 con celdas de 1:2).
+      if (thumbSrc) {
+        const cols = Math.max(1, w - 2)
+        nowRows.push(Box({ key: 'yt-thumb-box', marginBottom: 1, children: [Image({ key: 'yt-thumb-' + cur!.id, source: thumbSrc, columns: cols, rows: Math.max(4, Math.round((cols * 9) / 32)), alt: '♪' })] }))
+      }
       const info: any[] = wrap2(cur?.title || n.title || 'cargando…', tw).map((line) => t([span(line, C.text, { bold: true })]))
       if (cur?.ch) info.push(t([span(ytClip(cur.ch, tw), C.muted)]))
-      nowRows.push(
-        thumb
-          ? Box({
-              key: 'yt-head',
-              flexDirection: 'row',
-              children: [
-                Image({ key: 'yt-thumb-' + cur!.id, source: thumbSrc, columns: 14, rows: 4, alt: '♪' }),
-                Box({ key: 'yt-info', flexDirection: 'column', marginLeft: 1, flexGrow: 1, children: info }),
-              ],
-            })
-          : Box({ key: 'yt-head', flexDirection: 'column', children: info }),
-      )
+      nowRows.push(Box({ key: 'yt-head', flexDirection: 'column', children: info }))
       if (n.dur) {
         const bw = Math.max(6, w - 3)
         const f = Math.max(0, Math.min(bw, Math.round(((n.pos || 0) / n.dur) * bw)))
@@ -4806,7 +4799,7 @@ async function ytThumbFor($: any, id: string) {
   if (await $.fs.stat(ytThumbPath(id)).catch(() => undefined)) ytThumb[id] = 'ok'
   else {
     const r = await $.process
-      .run(['bash', '-c', 'mkdir -p "$1" && curl -fsSL -m 15 "https://i.ytimg.com/vi/$2/mqdefault.jpg" -o "$1/$2.jpg" && magick "$1/$2.jpg" -resize 160x90 "$1/$2.png" && rm -f "$1/$2.jpg"', 'nerv-thumb', `${home}/.cache/nerv/yt`, id], { timeoutMs: 30000 })
+      .run(['bash', '-c', 'mkdir -p "$1" && { curl -fsSL -m 15 "https://i.ytimg.com/vi/$2/maxresdefault.jpg" -o "$1/$2.jpg" || curl -fsSL -m 15 "https://i.ytimg.com/vi/$2/mqdefault.jpg" -o "$1/$2.jpg"; } && magick "$1/$2.jpg" -resize 640x360^ -gravity center -extent 640x360 "$1/$2-640.png" && rm -f "$1/$2.jpg"', 'nerv-thumb', `${home}/.cache/nerv/yt`, id], { timeoutMs: 30000 })
       .catch(() => undefined)
     ytThumb[id] = r?.exitCode === 0 ? 'ok' : 'fail'
   }
