@@ -215,6 +215,7 @@ const ytThumbPath = (id: string) => `${home}/.cache/nerv/yt/${id}-640.png`
 let ytRecent: string[] = []
 const ytSock = () => `${runDir}/nerv-yt.sock`
 const YT_COOKIES = 'chrome+gnomekeyring:Default'
+let ytCookiesOk = true
 const YT_FILL = [
   'sock=$1; ck=$2; map=$3; shift 3',
   'for id in "$@"; do',
@@ -4677,7 +4678,10 @@ async function ytLoad($: any, target: string, label: string) {
 
 async function ytResolve($: any, id: string) {
   const r = await $.process.run(['yt-dlp', '--cookies-from-browser', YT_COOKIES, '-f', 'bestaudio/best', '-g', '--no-warnings', `https://youtu.be/${id}`], { timeoutMs: 30000 }).catch(() => undefined)
-  const direct = String(r?.stdout || '').trim().split('\n')[0]
+  const direct = String(r?.stdout || '').trim().split('\n')[0] || ''
+  // Si leer las cookies de Chrome falla (llavero roto o bloqueado), mpv resuelve el tema solo y sin
+  // cookies: la URL directa que da yt-dlp sin cookies YouTube la rechaza con 403.
+  ytCookiesOk = direct.startsWith('http') || !/Item does not exist|keyring|secretstorage|cookies/i.test(String(r?.stderr || ''))
   return direct.startsWith('http') ? direct : ''
 }
 
@@ -4711,7 +4715,7 @@ async function ytStart($: any, list: YtItem[]) {
     const direct = await ytResolve($, list[0].id)
     await ytRemember($, list, direct, list[0].id)
     await $.process
-      .run(['setsid', '-f', 'mpv', '--no-video', '--no-terminal', '--volume=100', `--ytdl=${direct ? 'no' : 'yes'}`, `--input-ipc-server=${ytSock()}`, '--ytdl-format=bestaudio/best', `--ytdl-raw-options=cookies-from-browser=${YT_COOKIES}`, direct || `https://youtu.be/${list[0].id}`], { timeoutMs: 5000 })
+      .run(['setsid', '-f', 'mpv', '--no-video', '--no-terminal', '--volume=100', `--ytdl=${direct ? 'no' : 'yes'}`, `--input-ipc-server=${ytSock()}`, '--ytdl-format=bestaudio/best', ...(ytCookiesOk ? [`--ytdl-raw-options=cookies-from-browser=${YT_COOKIES}`] : []), direct || `https://youtu.be/${list[0].id}`], { timeoutMs: 5000 })
       .catch(() => undefined)
     if (list.length > 1) await $.process.run(['setsid', '-f', 'bash', '-c', YT_FILL, 'nerv-yt-fill', ytSock(), YT_COOKIES, ytMapPath(), ...list.slice(1).map((x) => x.id)], { timeoutMs: 5000 }).catch(() => undefined)
     await ytWaitSock($)
