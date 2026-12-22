@@ -1,5 +1,5 @@
 import { expect, test, mock } from 'claude-code/testing'
-import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, masiaQuota, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, olimpoWsNum, olimpoMapaParse, olimpoTareasParse, olimpoTareasFiltrar, olimpoTareasCuentas, olimpoTareasVacio, olimpoTokens, olimpoHace, olimpoCosto, olimpoEstadoInfo, ytCells, ytClip } from './register'
+import { CHAT_ROWS, cardAt, chatLines, chatScroll, effortShownIn, g0nShownIn, liveChat, liveViewers, wrapCells, acctFor, cpamSig, cxCalls, cxEvent, cxHits, cxPromptKey, cxTally, cxTool, liveBattery, liveDc, liveLens, mdlDim, mdlFilter, mdlGroups, masiaQuota, mdlLaunchCmd, mdlSplit, keepFlags, promptDraft, pngSource, missionNotify, missionWindow, cpamPick, acctOptions, transcriptPath, cpamContexts, acctBadge, cpamAutoAcct, ctxTotal, ctxGauge, shortModel, fitSegs, cellWidth, kfmt, eddParse, eddStory, eddCounts, eddActiveSlug, eddBacklog, sidePrompt, sideLines, orqParse, orqLive, orqPath, orqPulse, orqBar, orqResumen, orqDraw, orqVista, orqModelosParse, orqModelosSet, orqMdlCuentas, orqMdlError, orqPerfilesParse, orqPerfilArgv, orqPerfilLibre, orqPerfilGrupos, orqMdlRapidos, orqMdlCuentaComun, orqModelosSetUno, olimpoWsNum, olimpoMapaParse, olimpoTareasParse, olimpoTareasFiltrar, olimpoTareasCuentas, olimpoTareasVacio, olimpoTokens, olimpoHace, olimpoCosto, olimpoEstadoInfo, ytCells, ytClip, ytVideoLua, ytWinRect } from './register'
 
 const state = async ($: any) => {
   const r = await $.command.run({ command: 'nerv', args: 'debug' })
@@ -2967,20 +2967,22 @@ for (const [name, props, inner] of [
 
 // YOUTUBE con un reproductor simulado: la cola sale de lo que contesta mpv por el socket.
 const YT_TITLES = ['Small Town Kid - When the Feeling Is Gone (Lyric Video)', 'Bronski Beat - Smalltown Boy (Official Video) 🎵🎵', '久石譲 - 人生のメリーゴーランド ハウルの動く城 サウンドトラック', 'corto']
-const ytSession = async ($: any, on: any, props: any, pause = false) => {
+const ytSession = async ($: any, on: any, props: any, pause = false, extra: { answers?: Record<string, any>; run?: (argv: string[]) => string | undefined } = {}) => {
   mock.env(on, { HOME: '/h', XDG_RUNTIME_DIR: '/r' })
   mock.store(on)
   const clock = mock.clock(on)
   const ran: string[][] = []
   const sent: any[][] = []
   const items = Object.fromEntries(YT_TITLES.map((title, i) => ['idid' + i + 'xx', { id: 'idid' + i + 'xx', title, ch: 'Canal', d: i === 0 ? 3723 : 158 }]))
-  const answers: Record<string, any> = { 'time-pos': 14, duration: 156, pause, 'playlist-pos': 0, 'ao-volume': 35, 'media-title': YT_TITLES[0], playlist: YT_TITLES.map((_, i) => ({ filename: 'https://youtu.be/idid' + i + 'xx' })) }
+  const answers: Record<string, any> = Object.assign(extra.answers ?? {}, { 'time-pos': 14, duration: 156, pause, 'playlist-pos': 0, 'ao-volume': 35, 'media-title': YT_TITLES[0], playlist: YT_TITLES.map((_, i) => ({ filename: 'https://youtu.be/idid' + i + 'xx' })) })
+  const wrote: Record<string, string> = {}
+  on('fs.write', async (_$: any, e: any) => ((wrote[e.path] = e.text), { value: undefined }))
   on('ui.open', async () => ({ value: { isPlaced: true } }))
   on('fs.stat', async (_$: any, e: any) => {
     if (e.path === '/r/nerv-yt.sock' || e.path === '/r/nerv-yt.json') return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }
     throw new Error('ENOENT')
   })
-  on('fs.read', async (_$: any, e: any) => ({ value: e.path === '/r/nerv-yt.json' ? JSON.stringify({ items }) : '' }))
+  on('fs.read', async (_$: any, e: any) => ({ value: e.path === '/r/nerv-yt.json' ? JSON.stringify({ items }) : wrote[e.path] ?? '' }))
   on('process.run', async (_$: any, e: any) => {
     const argv: string[] = e.argv
     ran.push(argv)
@@ -2992,6 +2994,8 @@ const ytSession = async ($: any, on: any, props: any, pause = false) => {
     }
     if (argv[0] === 'yt-dlp' && argv.includes('--flat-playlist'))
       return { value: { exitCode: 0, stderr: '', stdout: JSON.stringify({ entries: YT_TITLES.map((title, i) => ({ id: 'res' + i + 'xxxx', title, duration: i === 0 ? 3723 : 158 })) }) } }
+    const out = extra.run?.(argv)
+    if (out !== undefined) return { value: { exitCode: 0, stderr: '', stdout: out } }
     return { value: { exitCode: 1, stdout: '', stderr: '' } }
   })
   on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
@@ -2999,7 +3003,7 @@ const ytSession = async ($: any, on: any, props: any, pause = false) => {
   await $.command.run({ command: 'nerv', args: 'yt algo' })
   await clock.advance(1500)
   const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props })
-  return { m, clock, ran, sent }
+  return { m, clock, ran, sent, wrote }
 }
 // Ancho mínimo que necesita un elemento del dibujo si nada se parte en dos renglones.
 const ytText = (el: any): string => (typeof el === 'string' ? el : !el || typeof el !== 'object' ? '' : (el.props?.label ?? '') + [el.children ?? []].flat().map(ytText).join(''))
@@ -3107,6 +3111,89 @@ test('YOUTUBE: cada botón de la tarjeta manda a mpv lo que dice', async ($, on)
   expect(await last('yq-go-2')).toEqual(['playlist-play-index', 2])
   expect(await last('yq-rm-1')).toEqual(['playlist-remove', 1])
   expect(await last('yt-stop')).toEqual(['quit'])
+})
+
+// Un Hyprland con la ventana de video abierta; la primera instancia es de una sesión vieja y no contesta.
+const ytHyprland = (win: { at: number[]; size: number[] }) => (argv: string[]) => {
+  if (argv[0] !== 'hyprctl') return undefined
+  if (argv[1] === 'instances') return JSON.stringify([{ instance: 'vieja' }, { instance: 'viva' }])
+  if (argv[2] !== 'viva') return undefined
+  if (argv[3] === 'monitors') return JSON.stringify([{ x: 0, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, reserved: [0, 26, 0, 0], focused: true }])
+  if (argv[3] === 'clients') return JSON.stringify([{ class: 'otra', at: [1, 2], size: [3, 4] }, { class: 'nerv-yt-video', ...win }])
+  return 'ok'
+}
+
+test('YOUTUBE: el chip video viene apagado y apagado no toca Hyprland ni le pide nada de más a mpv', async ($, on) => {
+  const { m, clock, ran, sent } = await ytSession($, on, PANE_PROPS)
+  expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(true)
+  await clock.advance(3000)
+  expect(ran.some((a) => a[0] === 'hyprctl')).toBe(false)
+  expect(JSON.stringify(sent)).not.toContain('nerv-yt-video')
+})
+
+test('YOUTUBE: prender video suma el script sin reiniciar la cola, guarda dónde queda la ventana y cerrarla sólo apaga el video', async ($, on) => {
+  const answers: Record<string, any> = {}
+  const { m, clock, ran, sent, wrote } = await ytSession($, on, PANE_PROPS, false, { answers, run: ytHyprland({ at: [300, 200], size: [400, 225] }) })
+  await m.drawn()
+  sent.length = 0
+  await m.press({ key: 'yt-video' })
+  await clock.advance(500)
+  expect(sent.filter((c) => c[0] !== 'get_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'on'], ['load-script', '/r/nerv-yt-video.lua']])
+  expect(wrote['/r/nerv-yt-video.lua']).toContain('"/r/nerv-yt.map"')
+  const rule = ran.find((a) => a[0] === 'hyprctl' && a[3] === 'eval' && a[4]?.includes('window_rule'))!
+  expect(rule[2]).toBe('viva')
+  expect(rule[4]).toContain('size = { 480, 270 }, move = { 1424, 794 }')
+  expect(rule[4]).not.toContain('monitor')
+  expect(ran.some((a) => a.includes('mpv') || a.includes('nerv-yt-kill'))).toBe(false)
+  expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(false)
+  answers['user-data/nerv-yt-video'] = 'on'
+  await clock.advance(3000)
+  expect(JSON.parse(wrote['/h/.local/state/nerv/prefs.json']!).ytWin).toEqual({ x: 300, y: 200, w: 400, h: 225 })
+  // Cerrar la ventana apaga el chip y no le corta nada al reproductor.
+  sent.length = 0
+  answers['user-data/nerv-yt-video'] = 'closed'
+  await clock.advance(3000)
+  expect(sent.filter((c) => c[0] !== 'get_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'off']])
+  expect(JSON.parse(wrote['/h/.local/state/nerv/prefs.json']!).ytVideo).toBe(false)
+  expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(true)
+  // Prenderlo de nuevo no vuelve a cargar el script; apagarlo desde el chip sólo manda el aviso.
+  sent.length = 0
+  answers['user-data/nerv-yt-video'] = 'off'
+  await m.press({ key: 'yt-video' })
+  await m.press({ key: 'yt-video' })
+  await clock.advance(500)
+  expect(sent.filter((c) => c[0] !== 'get_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'on'], ['set_property', 'user-data/nerv-yt-video', 'off']])
+})
+
+test('YOUTUBE: con video prendido espera a que mpv conteste antes de pedirle la ventana', async ($, on) => {
+  const answers: Record<string, any> = {}
+  const { m, clock, sent } = await ytSession($, on, PANE_PROPS, false, { answers, run: ytHyprland({ at: [1424, 794], size: [480, 270] }) })
+  await m.drawn()
+  delete answers.pause
+  sent.length = 0
+  const press = m.press({ key: 'yt-video' })
+  await clock.advance(1000)
+  expect(sent.some((c) => c[0] === 'set_property')).toBe(false)
+  answers.pause = false
+  await clock.advance(1000)
+  await press
+  expect(sent.filter((c) => c[0] === 'set_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'on']])
+})
+
+test('YOUTUBE: la ventana sale donde quedó si ese lugar existe; si no, abajo a la derecha del monitor con foco', () => {
+  const mon = (x: number, focused: boolean, more = {}) => ({ x, y: 0, width: 1920, height: 1080, scale: 1, transform: 0, reserved: [0, 26, 0, 0], focused, ...more })
+  const saved = { x: 100, y: 50, w: 400, h: 225 }
+  expect(ytWinRect([mon(0, false), mon(1920, true)], saved)).toEqual(saved)
+  expect(ytWinRect([mon(1920, true)], saved)).toEqual({ x: 3344, y: 794, w: 480, h: 270 })
+  expect(ytWinRect([mon(0, true, { scale: 2, reserved: [0, 0, 10, 20] })])).toEqual({ x: 454, y: 234, w: 480, h: 270 })
+  expect(ytWinRect([mon(0, true, { transform: 1 })])).toEqual({ x: 584, y: 1634, w: 480, h: 270 })
+  expect(ytWinRect([])).toBeUndefined()
+})
+
+test('YOUTUBE: el script de video lleva los datos escapados y no deja `${}` sin resolver', () => {
+  const lua = ytVideoLua('app', 'user-data/x', 'chrome:"raro"', '/r/mapa')
+  expect(lua).toContain('local APP, KEY, COOKIES, MAP = "app", "user-data/x", "chrome:\\"raro\\"", "/r/mapa"')
+  expect(lua.match(/\$\{[^}]*\}/g)).toEqual(['${media-title}'])
 })
 
 test('YOUTUBE: limpiar cola también corta la carga del resto de los temas', async ($, on) => {

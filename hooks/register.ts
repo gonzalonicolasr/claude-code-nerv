@@ -242,6 +242,137 @@ let ytNote = ''
 const YT_ICON = { prev: '\uf048', pause: '\uf04c', next: '\uf051', heart: '\uf004' }
 // Corta la carga del resto de la cola (el bash `nerv-yt-fill`) sin tocar el reproductor.
 const YT_STOP_FILL = 'for p in $(pgrep -x bash); do tr "\\0" "\\n" </proc/$p/cmdline 2>/dev/null | grep -qx nerv-yt-fill && [ "$p" != $$ ] && kill "$p"; done; true'
+// Video opcional: el reproductor sigue siendo el de solo audio y este script de mpv, que se carga la
+// primera vez que se prende el chip, le suma el video como pista aparte. Así la cola, el mapa url→id y
+// la posición no se tocan. NERV manda `on`/`off` en YT_VIDEO_KEY; cerrar la ventana deja `closed`.
+const YT_VIDEO_APP = 'nerv-yt-video'
+const YT_VIDEO_KEY = 'user-data/nerv-yt-video'
+const ytVideoPath = () => `${runDir}/nerv-yt-video.lua`
+let ytVideo = false
+type YtRect = { x: number; y: number; w: number; h: number }
+let ytWin: YtRect | undefined
+let ytPlacing = false
+export const ytVideoLua = (app: string, key: string, cookies: string, map: string) => `
+local APP, KEY, COOKIES, MAP = ${[app, key, cookies, map].map((x) => JSON.stringify(x)).join(', ')}
+local on, turn, cache, busy, reloaded = false, 0, {}, {}, nil
+
+local function id_of(path)
+  local id = path:match('youtu%.be/([%w_-]+)')
+  if id then return id end
+  local f = io.open(MAP)
+  if not f then return nil end
+  for line in f:lines() do
+    local u, i = line:match('^(.-)\t(.+)$')
+    if u == path then id = i end
+  end
+  f:close()
+  return id
+end
+
+-- Las URLs de YouTube vencen a las 6 horas: una resuelta hace más de 3 no se reusa.
+local function resolve(id, cb)
+  local c = cache[id]
+  if c and mp.get_time() - c.at < 10800 then return cb(c.url) end
+  if busy[id] then busy[id] = cb return end
+  busy[id] = cb
+  mp.command_native_async({ name = 'subprocess', playback_only = false, capture_stdout = true, capture_stderr = true,
+    args = { 'yt-dlp', '--cookies-from-browser', COOKIES, '-f', 'bestvideo[height<=480]/best[height<=480]', '-g', '--no-warnings', 'https://youtu.be/' .. id } },
+    function(_, r)
+      local url = r and (r.stdout or ''):match('^(http%S+)')
+      if url then cache[id] = { url = url, at = mp.get_time() } end
+      local done = busy[id]
+      busy[id] = nil
+      done(url)
+    end)
+end
+
+-- Deja resuelto el video del tema que sigue, así aparece apenas arranca.
+local function ahead()
+  if not on or not mp.get_property('current-tracks/video/id') then return end
+  local path = mp.get_property('playlist/' .. (mp.get_property_number('playlist-pos', 0) + 1) .. '/filename')
+  local id = path and not path:find('youtu.be/', 1, true) and id_of(path)
+  if id and not cache[id] and not busy[id] then resolve(id, function() end) end
+end
+
+local function attach()
+  if not on then return end
+  turn = turn + 1
+  local mine, path = turn, mp.get_property('path')
+  if not path then return end
+  -- Los temas que resuelve mpv ya traen el video, a veces en varias calidades: la mejor de hasta 480p.
+  local best
+  for _, t in ipairs(mp.get_property_native('track-list', {})) do
+    local h = t.type == 'video' and not t.albumart and t['demux-h']
+    if h and h <= 480 and (not best or h > best['demux-h']) then best = t end
+  end
+  if best then
+    mp.set_property('vid', best.id)
+    return ahead()
+  end
+  local id = id_of(path)
+  if not id then return mp.osd_message('este tema no tiene video', 4) end
+  mp.osd_message('cargando el video…', 30)
+  resolve(id, function(url)
+    if not on or mine ~= turn then return end
+    if url and mp.commandv('video-add', url, 'select') then
+      mp.osd_message('')
+      return ahead()
+    end
+    cache[id] = nil
+    -- Sin cookies la URL directa da 403: mpv vuelve a resolver el mismo tema, en la misma posición.
+    if path:find('youtu.be/', 1, true) and reloaded ~= path then
+      reloaded = path
+      mp.set_property('start', tostring(mp.get_property_number('time-pos', 0)))
+      return mp.commandv('playlist-play-index', 'current')
+    end
+    mp.osd_message('no se pudo cargar el video', 4)
+  end)
+end
+
+local function set(want)
+  if want == on then return end
+  on = want
+  turn = turn + 1
+  if on then
+    -- target-colorspace-hint: sin esto mpv y el driver Vulkan piden los dos el color de la ventana y Hyprland corta la conexión.
+    for k, v in pairs({ ['target-colorspace-hint'] = 'no', ['wayland-app-id'] = APP, title = 'NERV · \${media-title}', border = 'no', osc = 'no', ['auto-window-resize'] = 'no',
+      ['ytdl-format'] = 'bestvideo[height<=480]+bestaudio/best[height<=480]' }) do mp.set_property(k, v) end
+    mp.set_property('force-window', 'yes')
+    attach()
+  else
+    mp.set_property('ytdl-format', 'bestaudio/best')
+    mp.set_property('force-window', 'no')
+    mp.set_property('vid', 'no')
+    for _, t in ipairs(mp.get_property_native('track-list', {})) do
+      if t.type == 'video' and t.external then mp.commandv('video-remove', t.id) end
+    end
+  end
+end
+
+mp.register_event('file-loaded', function()
+  if reloaded then mp.set_property('start', 'none') end
+  if reloaded ~= mp.get_property('path') then reloaded = nil end
+  attach()
+end)
+mp.observe_property('playlist-count', 'native', ahead)
+mp.observe_property(KEY, 'native', function(_, v) set(v == 'on') end)
+for _, k in ipairs({ 'CLOSE_WIN', 'q', 'Q' }) do
+  mp.add_forced_key_binding(k, 'nerv-cerrar-' .. k, function() mp.set_property(KEY, 'closed') end)
+end
+`
+// Dónde va la ventana: donde la dejó Gon si ese lugar sigue en algún monitor; si no, abajo a la derecha del que tiene foco.
+export const ytWinRect = (monitors: any[], saved?: YtRect): YtRect | undefined => {
+  const area = (m: any) => {
+    const [w, h] = m.transform % 2 ? [m.height, m.width] : [m.width, m.height]
+    return { x: m.x, y: m.y, w: w / (m.scale || 1), h: h / (m.scale || 1) }
+  }
+  if (saved && monitors.map(area).some((a) => saved.x + saved.w / 2 >= a.x && saved.x + saved.w / 2 < a.x + a.w && saved.y + saved.h / 2 >= a.y && saved.y + saved.h / 2 < a.y + a.h)) return saved
+  const m = monitors.find((x) => x.focused) || monitors[0]
+  if (!m) return undefined
+  const a = area(m)
+  const [, , right = 0, bottom = 0] = m.reserved || []
+  return { x: Math.round(a.x + a.w - right - 480 - 16), y: Math.round(a.y + a.h - bottom - 270 - 16), w: 480, h: 270 }
+}
 // Ancho en celdas de un título: además de kanji, los emojis ocupan 2 y los modificadores 0.
 export const ytCells = (s: string) => {
   let w = 0
@@ -3499,6 +3630,7 @@ function draw($: any, e: any) {
                 chip('yt-pause', n.pause ? '▶' : YT_ICON.pause, true, n.pause ? C.amber : C.tabBg, () => void ytCtl($, ['cycle', 'pause'])),
                 chip('yt-next', YT_ICON.next, true, C.tabBg, () => void ytCtl($, ['playlist-next'])),
                 chip('yt-stop', '■', true, C.tabBg, () => void ytCtl($, ['quit'])),
+                chip('yt-video', 'video', ytVideo, C.tabBg, () => void ytVideoToggle($)),
               ],
             }),
             Box({
@@ -4119,6 +4251,8 @@ async function syncPrefs($: any) {
     }
     pinned = next
   }
+  ytVideo = p.ytVideo === true
+  ytWin = p.ytWin
   if (Array.isArray(p.folded)) {
     folded.clear()
     for (const k of p.folded) folded.add(String(k))
@@ -4718,7 +4852,7 @@ async function ytStart($: any, list: YtItem[]) {
       .run(['setsid', '-f', 'mpv', '--no-video', '--no-terminal', '--volume=100', `--ytdl=${direct ? 'no' : 'yes'}`, `--input-ipc-server=${ytSock()}`, '--ytdl-format=bestaudio/best', ...(ytCookiesOk ? [`--ytdl-raw-options=cookies-from-browser=${YT_COOKIES}`] : []), direct || `https://youtu.be/${list[0].id}`], { timeoutMs: 5000 })
       .catch(() => undefined)
     if (list.length > 1) await $.process.run(['setsid', '-f', 'bash', '-c', YT_FILL, 'nerv-yt-fill', ytSock(), YT_COOKIES, ytMapPath(), ...list.slice(1).map((x) => x.id)], { timeoutMs: 5000 }).catch(() => undefined)
-    await ytWaitSock($)
+    if ((await ytWaitSock($)) && ytVideo) await ytVideoSet($, true)
   } finally {
     ytStarting = 0
     await $.process.run(['rm', '-f', ytStartFile()], { timeoutMs: 5000 }).catch(() => undefined)
@@ -4765,7 +4899,7 @@ async function ytPoll($: any) {
     if (yt.now) ((yt.now = undefined), (yt.queue = []), $.ui.invalidate('ui.render'))
     return
   }
-  const [pos, dur, pause, idx, aoVol, title, list] = await ytSend($, [['get_property', 'time-pos'], ['get_property', 'duration'], ['get_property', 'pause'], ['get_property', 'playlist-pos'], ['get_property', 'ao-volume'], ['get_property', 'media-title'], ['get_property', 'playlist']]).catch(() => [])
+  const [pos, dur, pause, idx, aoVol, title, list, video] = await ytSend($, [['get_property', 'time-pos'], ['get_property', 'duration'], ['get_property', 'pause'], ['get_property', 'playlist-pos'], ['get_property', 'ao-volume'], ['get_property', 'media-title'], ['get_property', 'playlist'], ...(ytVideo ? [['get_property', YT_VIDEO_KEY]] : [])]).catch(() => [])
   const vol = typeof aoVol === 'number' ? aoVol : undefined
   if (idx === undefined && pause === undefined) {
     yt.now = undefined
@@ -4793,8 +4927,104 @@ async function ytPoll($: any) {
       return ytItems[id] || ytLegacy[k] || { id, title: e?.title || 'tema de la cola', ch: '', d: 0 }
     })
     yt.now = { pos, dur, pause, idx: Number(idx) || 0, vol, title }
+    if (ytVideo) await ytVideoPoll($, video)
   }
   $.ui.invalidate('ui.render')
+}
+
+// La HYPRLAND_INSTANCE_SIGNATURE del entorno puede ser de una sesión vieja: vale la instancia que contesta.
+let hyprSig = ''
+async function hypr($: any, args: string[]): Promise<string> {
+  const run = (argv: string[]) => $.process.run(['hyprctl', ...argv], { timeoutMs: 3000 }).catch(() => undefined)
+  if (!hyprSig) {
+    let found: any[] = []
+    try {
+      found = JSON.parse((await run(['instances', '-j']))?.stdout || '[]')
+    } catch {}
+    for (const { instance } of found) if ((await run(['-i', instance, 'monitors', '-j']))?.exitCode === 0) hyprSig = instance
+    if (!hyprSig) return ''
+  }
+  const r = await run(['-i', hyprSig, ...args])
+  if (r?.exitCode === 0) return String(r.stdout || '')
+  hyprSig = ''
+  return ''
+}
+const hyprJson = async ($: any, what: string): Promise<any[]> => {
+  try {
+    return JSON.parse((await hypr($, [what, '-j'])) || '[]')
+  } catch {
+    return []
+  }
+}
+const ytWinNow = async ($: any): Promise<YtRect | undefined> => {
+  const c = (await hyprJson($, 'clients')).find((x) => x.class === YT_VIDEO_APP)
+  return c && { x: c.at[0], y: c.at[1], w: c.size[0], h: c.size[1] }
+}
+const sameRect = (a?: YtRect, b?: YtRect) => !!a && !!b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
+
+async function ytVideoToggle($: any) {
+  ytVideo = !ytVideo
+  $.ui.invalidate('ui.render')
+  await savePrefs($, { ytVideo })
+  await ytVideoSet($, ytVideo)
+}
+
+async function ytVideoSet($: any, on: boolean) {
+  if (!(await $.fs.stat(ytSock()).catch(() => undefined))) return
+  // El archivo del socket puede ser del reproductor anterior: se espera a que mpv conteste.
+  let [pause, state] = [undefined, undefined] as any[]
+  for (let k = 0; k < 40; k++) {
+    ;[pause, state] = await ytSend($, [['get_property', 'pause'], ['get_property', YT_VIDEO_KEY]]).catch(() => [])
+    if (pause !== undefined) break
+    await $.clock.sleep(250).catch(() => undefined)
+  }
+  if (!on) {
+    if (state !== undefined) await ytSend($, [['set_property', YT_VIDEO_KEY, 'off']]).catch(() => undefined)
+    return
+  }
+  const monitors = await hyprJson($, 'monitors')
+  const rect = ytWinRect(monitors, ytWin)
+  if (rect) {
+    // Regla en memoria de Hyprland (no toca ~/.config/hypr): la ventana ya nace flotando, fija, sin foco y
+    // sin barra. `move` es relativo al monitor con foco y no sale de él; `monitor` no sirve: se lleva el foco.
+    const m = monitors.find((x) => x.focused) || monitors[0]
+    await hypr($, ['eval', `hl.window_rule({ name = '${YT_VIDEO_APP}', match = { class = '^${YT_VIDEO_APP}$' }, float = true, pin = true, no_initial_focus = true, no_dim = true, opacity = '1 1', border_size = 0, tag = '-omarchy-titlebar', size = { ${rect.w}, ${rect.h} }, move = { ${rect.x - m.x}, ${rect.y - m.y} } })`])
+  }
+  if (state === undefined) await $.fs.write(ytVideoPath(), ytVideoLua(YT_VIDEO_APP, YT_VIDEO_KEY, YT_COOKIES, ytMapPath())).catch(() => undefined)
+  await ytSend($, [['set_property', YT_VIDEO_KEY, 'on'], ...(state === undefined ? [['load-script', ytVideoPath()]] : [])]).catch(() => undefined)
+  if (rect) void ytVideoPlace($, rect)
+}
+
+// Si la ventana nació en otro lado (quedó guardada en otro monitor), la lleva a su lugar.
+async function ytVideoPlace($: any, rect: YtRect) {
+  ytPlacing = true
+  try {
+    for (let k = 0; k < 40 && ytVideo; k++) {
+      const at = await ytWinNow($)
+      if (at) {
+        const win = `window = 'class:^${YT_VIDEO_APP}$'`
+        if (!sameRect(at, rect)) await hypr($, ['eval', `hl.dispatch(hl.dsp.window.resize({ x = ${rect.w}, y = ${rect.h}, ${win} })) hl.dispatch(hl.dsp.window.move({ x = ${rect.x}, y = ${rect.y}, ${win} }))`])
+        return
+      }
+      await $.clock.sleep(250).catch(() => undefined)
+    }
+  } finally {
+    ytPlacing = false
+  }
+}
+
+async function ytVideoPoll($: any, state: unknown) {
+  if (state === 'closed') {
+    ytVideo = false
+    await ytSend($, [['set_property', YT_VIDEO_KEY, 'off']]).catch(() => undefined)
+    await savePrefs($, { ytVideo })
+    return
+  }
+  if (state !== 'on' || ytPlacing) return
+  const at = await ytWinNow($)
+  if (!at || ytPlacing || sameRect(at, ytWin)) return
+  ytWin = at
+  await savePrefs($, { ytWin })
 }
 
 async function ytThumbFor($: any, id: string) {
