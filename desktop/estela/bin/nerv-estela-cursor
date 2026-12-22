@@ -1,0 +1,376 @@
+#!/usr/bin/python3 -I
+"""Sigue el cursor de texto de la terminal enfocada en Herdr app y avisa cada movimiento al
+plugin gon.nerv-estela (evento de Hyprland "nerv-cursor,x0,y0,x1,y1,ancho,alto", en px;
+x,y es la esquina de la celda).
+
+Herdr no dice dónde está el cursor, así que:
+  - fila y columna salen de "hc attach --observe" (solo mira: no escribe ni redimensiona);
+  - el origen en píxeles sale de ubicar el bloque del cursor, por su color, en una captura de
+    la ventana de Herdr. Se hace al cambiar de terminal o de tamaño; la captura no se guarda.
+Solo trabaja mientras Herdr tiene el foco.
+
+  nerv-estela-cursor              corre (systemd)
+  nerv-estela-cursor --self-test  prueba el seguidor
+"""
+import codecs, fcntl, glob, json, os, pty, re, select, signal, socket, struct, subprocess, sys, termios, time
+import unicodedata
+
+HOME = os.path.expanduser("~")
+RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+APP = "herdr-app"
+
+TOKEN = re.compile(
+    r"\x1b\[([0-?]*)([ -/]*)([@-~])"            # CSI
+    r"|\x1b[\]PX^_].*?(?:\x07|\x1b\\)"          # OSC, DCS, etc.
+    r"|\x1b[ -/]+[0-~]"                         # juegos de caracteres
+    r"|\x1b([0-Z\\^-~])"                        # ESC x
+    r"|([\x00-\x1a\x1c-\x1f\x7f])"              # controles
+    r"|([^\x00-\x1f\x7f]+)", re.S)              # texto
+
+
+def ancho(ch):
+    if unicodedata.combining(ch) or ch in "\u200b\u200d\ufe0e\ufe0f":
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+class Cursor:
+    """Lo mínimo de un emulador para saber dónde queda el cursor (base 0)."""
+
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        self.r = self.c = 0
+        self.top, self.bot = 0, rows - 1
+        self.guardado = (0, 0)
+        self.sync = False
+        self.visible = True
+        self.resto = ""
+        self.dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def texto(self, s):
+        for w in ([1] * len(s) if s.isascii() else map(ancho, s)):
+            if self.c + w > self.cols:      # el salto de línea se hace recién al escribir de más
+                self.c = 0
+                self.baja()
+            self.c += w
+
+    def baja(self):
+        if self.r != self.bot:
+            self.r = min(self.r + 1, self.rows - 1)
+
+    def feed(self, data):
+        s = self.resto + self.dec.decode(data)
+        i = 0
+        while i < len(s):
+            m = TOKEN.match(s, i)
+            if not m:                       # secuencia cortada: espera el resto
+                if len(s) - i < 1 << 20:
+                    break
+                i += 1
+                continue
+            i = m.end()
+            par, _, fin, esc, ctl, txt = m.groups()
+            if txt:
+                self.texto(txt)
+            elif ctl:
+                if ctl == "\r": self.c = 0
+                elif ctl in "\n\v\f": self.baja()
+                elif ctl == "\b": self.c = max(0, min(self.c, self.cols - 1) - 1)
+                elif ctl == "\t": self.c = min(self.cols - 1, (self.c // 8 + 1) * 8)
+            elif esc:
+                if esc == "7": self.guardado = (self.r, self.c)
+                elif esc == "8": self.r, self.c = self.guardado
+                elif esc == "D": self.baja()
+                elif esc == "E": self.c = 0; self.baja()
+                elif esc == "M" and self.r != self.top: self.r = max(0, self.r - 1)
+                elif esc == "c": self.r = self.c = 0; self.top, self.bot = 0, self.rows - 1
+            elif fin:
+                self.csi(par, fin)
+        self.resto = s[i:]
+
+    def csi(self, par, fin):
+        if par[:1] in ("?", ">", "<", "="):
+            if par[0] == "?" and fin in "hl":
+                for n in par[1:].split(";"):
+                    if n == "2026": self.sync = fin == "h"
+                    elif n == "25": self.visible = fin == "h"
+                    elif n in ("1048", "1049"):
+                        if fin == "h": self.guardado = (self.r, self.c)
+                        else: self.r, self.c = self.guardado
+            return
+        ps = [int(x) if x.isdigit() else 0 for x in par.split(";")]
+        n = max(1, ps[0])
+        col = min(self.c, self.cols - 1)
+        if fin == "A": self.r = max(self.top if self.r >= self.top else 0, self.r - n)
+        elif fin in "Be": self.r = min(self.bot if self.r <= self.bot else self.rows - 1, self.r + n)
+        elif fin in "Ca": self.c = min(self.cols - 1, col + n)
+        elif fin == "D": self.c = max(0, col - n)
+        elif fin == "E": self.r = min(self.rows - 1, self.r + n); self.c = 0
+        elif fin == "F": self.r = max(0, self.r - n); self.c = 0
+        elif fin in "G`": self.c = min(self.cols, n) - 1
+        elif fin == "d": self.r = min(self.rows, n) - 1
+        elif fin in "Hf":
+            self.r = min(self.rows, n) - 1
+            self.c = min(self.cols, max(1, ps[1] if len(ps) > 1 else 1)) - 1
+        elif fin == "I": self.c = min(self.cols - 1, (col // 8 + n) * 8)
+        elif fin == "Z": self.c = max(0, ((col + 7) // 8 - n) * 8)
+        elif fin in "LM": self.c = 0
+        elif fin == "b": self.texto(" " * n)
+        elif fin == "s" and not par: self.guardado = (self.r, self.c)
+        elif fin == "u" and not par: self.r, self.c = self.guardado
+        elif fin == "r":
+            self.top = n - 1
+            self.bot = min(self.rows, ps[1] if len(ps) > 1 and ps[1] else self.rows) - 1
+            self.r = self.c = 0
+
+    @property
+    def pos(self):
+        return self.r, min(self.c, self.cols - 1)
+
+
+def self_test():
+    casos = [
+        (b"hola", (0, 4)), (b"hola\r\nab", (1, 2)), (b"\x1b[5;3Hx", (4, 3)),
+        (b"0123456789", (0, 9)), (b"0123456789a", (1, 1)), (b"\xe6\x97\xa5\xe6\x9c\xac", (0, 4)),
+        (b"\x1b]2;titulo\x07ab\x1b[D", (0, 1)), (b"\x1b[3;4H\x1b7\x1b[H\x1b8", (2, 3)),
+        (b"\x1b[8;1H\n\n", (7, 0)), (b"\x1b[=5;1u\x1b[>4;2m\x1b[2;2H", (1, 1)),
+        (b"\x1b[2;5r\x1b[5;1H\n", (4, 0)), (b"abc\b\b", (0, 1)), (b"\x1b(Bab", (0, 2)),
+    ]
+    mal = 0
+    for data, quiero in casos:
+        for paso in (len(data), 1):         # entero y byte por byte
+            t = Cursor(8, 10)
+            for i in range(0, len(data), paso):
+                t.feed(data[i:i + paso])
+            if t.pos != quiero:
+                mal += 1
+                print("MAL", data, t.pos, "esperado", quiero)
+    print("self-test:", "OK" if not mal else f"{mal} fallas")
+    sys.exit(1 if mal else 0)
+
+
+# ---------------------------------------------------------------- escritorio
+
+def correr(*cmd, binario=False):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=3)
+        return r.stdout if binario else r.stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return b"" if binario else ""
+
+
+def leer_json(txt):
+    try:
+        return json.loads(txt)
+    except ValueError:
+        return {}
+
+
+class Hypr:
+    def __init__(self):
+        for d in sorted(glob.glob(f"{RUN}/hypr/*/"), key=os.path.getmtime, reverse=True):
+            s = socket.socket(socket.AF_UNIX)
+            try:
+                s.connect(d + ".socket2.sock")
+            except OSError:
+                continue
+            self.dir, self.ev, self.buf = d, s, b""
+            return
+        raise ConnectionError("no hay Hyprland")
+
+    def pedir(self, msg):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(self.dir + ".socket.sock")
+            s.sendall(msg.encode())
+            out = b""
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    return out.decode(errors="replace")
+                out += b
+
+    def eventos(self):
+        b = self.ev.recv(65536)
+        if not b:
+            raise ConnectionError("Hyprland cerró")
+        *lineas, self.buf = (self.buf + b).split(b"\n")
+        return [l.decode(errors="replace") for l in lineas]
+
+
+def terminal_enfocada(cache):
+    st = leer_json(correr("herdr-app", "status"))
+    pane = st.get("focused_pane")
+    if not pane or st.get("overlays"):
+        return None, st
+    if cache.get("pane") != pane:
+        cache.clear()
+        cache["pane"] = pane
+        for sp in leer_json(correr("herdr-app", "ls")).get("spaces", []):
+            for tab in sp.get("tabs", []):
+                for t in tab.get("terminals", []):
+                    if t.get("pane") == pane:
+                        cache["term"] = t["terminal"]
+    return cache.get("term"), st
+
+
+def color_cursor(layout):
+    for n in (layout, "nerv"):
+        try:
+            c = json.load(open(f"{HOME}/.config/herdr-app/themes/{n}.json"))["cursor"]
+            return bytes.fromhex(c.lstrip("#"))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return bytes.fromhex("9d6bff")
+
+
+def bloques(ppm, color):
+    """Rectángulos macizos del color del cursor, del tamaño de una celda: (x, y, w, h)."""
+    try:
+        _, tam, _, d = ppm.split(b"\n", 3)
+        w, h = map(int, tam.split())
+    except ValueError:
+        return []
+    px = lambda x, y: d[(y * w + x) * 3:(y * w + x) * 3 + 3]
+    out, i = [], 0
+    while (i := d.find(color * 5, i)) >= 0:
+        if i % 3:
+            i += 1
+            continue
+        y, x = divmod(i // 3, w)
+        x2 = x
+        while x2 < w and px(x2, y) == color:
+            x2 += 1
+        if y == 0 or px(x, y - 1) != color:
+            y2 = y
+            while y2 < h and px(x, y2) == color:
+                y2 += 1
+            if x2 - x <= 20 and 9 <= y2 - y <= 48:
+                out.append((x, y, x2 - x, y2 - y))
+        i = (y * w + x2) * 3
+    return out
+
+
+class Vista:
+    """Una terminal observada."""
+
+    def __init__(self, term, rows, cols):
+        self.term, self.rows, self.cols = term, rows, cols
+        self.cur = Cursor(rows, cols)
+        self.origen = None                  # (x, y, ancho, alto) de la celda 0,0
+        self.ultima = None
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.environ.pop("HC_TERMINAL_ID", None)
+            os.environ.pop("HC_SCOPE", None)
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp("hc", ["hc", "attach", "--observe", term])
+
+    def cerrar(self):
+        os.close(self.fd)
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        os.waitpid(self.pid, 0)
+
+    def calibrar(self, win, color):
+        """Ubica el bloque del cursor en pantalla y despeja dónde empieza la grilla."""
+        (wx, wy), (ww, wh) = win
+        r, c = self.cur.pos
+        sirven = []
+        for x, y, w, h in bloques(correr("grim", "-t", "ppm", "-g", f"{wx},{wy} {ww}x{wh}", "-", binario=True), color):
+            ox, oy = x - c * w, y - r * h
+            if ox >= 0 and oy >= 0 and ox + self.cols * w <= ww + w and oy + self.rows * h <= wh + h:
+                sirven.append((wx + ox, wy + oy, w, h))
+        self.origen = sirven[0] if len(sirven) == 1 else None
+
+    def esquina(self, pos):
+        x, y, w, h = self.origen
+        return x + pos[1] * w, y + pos[0] * h
+
+
+def main():
+    hy = Hypr()
+    activa = leer_json(hy.pedir("j/activewindow")).get("class") == APP
+    vista, win, color, cache = None, None, None, {}
+    mirar = 0.0                             # próxima vez que se consulta el foco
+    quieto = 0.0                            # último movimiento del cursor
+    intento = 0.0
+    while True:
+        ahora = time.monotonic()
+        if activa and ahora >= mirar:
+            mirar = ahora + 0.5
+            term, st = terminal_enfocada(cache)
+            g = leer_json(correr("hc", "get", term, "--json")) if term else {}
+            v = leer_json(hy.pedir("j/activewindow"))
+            nueva = (v.get("at"), v.get("size")) if v.get("class") == APP else None
+            clave = (term, g.get("rows"), g.get("cols"))
+            if vista and clave != (vista.term, vista.rows, vista.cols):
+                vista.cerrar()
+                vista = None
+            if not vista and term and g.get("state") == "live":
+                vista = Vista(*clave)
+                quieto = time.monotonic()
+            col = color_cursor(st.get("layout"))
+            if (nueva, col) != (win, color):
+                win, color = nueva, col
+                if vista:
+                    vista.origen = None
+        elif not activa and vista:
+            vista.cerrar()
+            vista = None
+
+        # con el cursor quieto (y la última estela ya apagada) se puede ubicar en pantalla
+        if vista and win and vista.cur.visible and not vista.origen and ahora - quieto > 0.7 and ahora - intento > 1:
+            intento = ahora
+            antes = vista.cur.pos
+            vista.calibrar(win, color)
+            if select.select([vista.fd], [], [], 0)[0]:
+                vista.cur.feed(leer(vista.fd))
+                if vista.cur.pos != antes:
+                    vista.origen = None
+            vista.ultima = vista.cur.pos
+
+        fds = [hy.ev] + ([vista.fd] if vista else [])
+        listos = select.select(fds, [], [], 0.25 if activa else None)[0]
+        if hy.ev in listos:
+            for l in hy.eventos():
+                if l.startswith("activewindow>>"):
+                    activa = l[14:].split(",")[0] == APP
+                    mirar = 0.0
+                elif l.startswith("custom>>nerv-click"):
+                    mirar = min(mirar, time.monotonic() + 0.08)
+        if vista and vista.fd in listos:
+            while True:                     # junta el redibujo entero antes de mirar dónde quedó
+                data = leer(vista.fd)
+                if not data:
+                    vista.cerrar()
+                    vista = None
+                    break
+                vista.cur.feed(data)
+                espera = 0.05 if vista.cur.sync else 0.003
+                if not select.select([vista.fd], [], [], espera)[0]:
+                    break
+            # oculto: el programa lo pasea mientras redibuja, no es donde se escribe
+            if vista and vista.cur.visible and vista.cur.pos != vista.ultima:
+                quieto = time.monotonic()
+                if vista.origen and vista.ultima:
+                    a, b = vista.esquina(vista.ultima), vista.esquina(vista.cur.pos)
+                    w, h = vista.origen[2:]
+                    hy.pedir(f'dispatch hl.dsp.event("nerv-cursor,{a[0]},{a[1]},{b[0]},{b[1]},{w},{h}")')
+                vista.ultima = vista.cur.pos
+
+
+def leer(fd):
+    try:
+        return os.read(fd, 65536)
+    except OSError:
+        return b""
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        self_test()
+    main()

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "gon.nerv-estela",
+  "name": "NERV · Estela",
+  "version": "1.0.0",
+  "author": "Gon",
+  "license": "MIT",
+  "description": "La goma y la ráfaga del cursor de Ghostty, en cada clic: va del clic anterior al nuevo. Dibuja encima sin tomar el mouse.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}
