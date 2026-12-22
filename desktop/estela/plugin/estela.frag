@@ -13,7 +13,7 @@ layout(std140, binding = 0) uniform buf {
     vec2 cur;      // clic nuevo
     vec2 hs;       // medio tamaño del "cursor"
     vec4 tinte;
-    float texto;   // 1 = cursor de texto, 0 = clic
+    float texto;   // 0 = clic, 1 = salto del cursor de texto, 2 = letra por letra
 };
 
 const float SMEAR_SALTO    = 0.20;
@@ -64,7 +64,7 @@ float easeOut(float x) { return 1.0 - pow(1.0 - x, 3.0); }
 void main() {
     vec2 p = origen + qt_TexCoord0 * tam;
     vec4 col = vec4(0.0); // alfa premultiplicado
-    bool grande = texto < 0.5 || abs(cur.y - prev.y) > hs.y || abs(cur.x - prev.x) > hs.x * 7.0;
+    bool grande = texto < 1.5;
     float afuera = texto > 0.5 ? step(0.0, sdBox(p, cur, hs)) : 1.0; // no tapar la letra bajo el cursor
     float jump = clamp(distance(prev, cur) / (hs.y * 24.0), 0.0, 1.0);
 
@@ -91,7 +91,7 @@ void main() {
         vec2 dir = cur - tail;
         float along = clamp(dot(p - tail, dir) / max(dot(dir, dir), 1e-4), 0.0, 1.0);
         // en el clic no queda un cursor en la punta: se apaga al final en vez de cortarse
-        float a = (1.0 - smoothstep(-0.75, 0.75, d)) * mix(0.35, 1.0, along) * afuera;
+        float a = (1.0 - smoothstep(-0.75, 0.75, d)) * (grande ? mix(0.35, 1.0, along) : mix(0.15, 0.8, along * along)) * afuera;
         if (texto < 0.5) a *= 1.0 - smoothstep(0.7, 1.0, ts);
         col = vec4(tinte.rgb * a, a) + col * (1.0 - a);
     }

@@ -18,12 +18,13 @@ import unicodedata
 HOME = os.path.expanduser("~")
 RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 APP = "herdr-app"
+SALTO_FIRME = 0.06      # segundos que el cursor tiene que quedarse para contar como salto
 
 TOKEN = re.compile(
     r"\x1b\[([0-?]*)([ -/]*)([@-~])"            # CSI
     r"|\x1b[\]PX^_].*?(?:\x07|\x1b\\)"          # OSC, DCS, etc.
     r"|\x1b[ -/]+[0-~]"                         # juegos de caracteres
-    r"|\x1b([0-Z\\^-~])"                        # ESC x
+    r"|\x1b([0-OQ-WYZ\\`-~])"                   # ESC x (P X ^ _ abren una cadena: arriba)
     r"|([\x00-\x1a\x1c-\x1f\x7f])"              # controles
     r"|([^\x00-\x1f\x7f]+)", re.S)              # texto
 
@@ -135,6 +136,7 @@ def self_test():
         (b"\x1b]2;titulo\x07ab\x1b[D", (0, 1)), (b"\x1b[3;4H\x1b7\x1b[H\x1b8", (2, 3)),
         (b"\x1b[8;1H\n\n", (7, 0)), (b"\x1b[=5;1u\x1b[>4;2m\x1b[2;2H", (1, 1)),
         (b"\x1b[2;5r\x1b[5;1H\n", (4, 0)), (b"abc\b\b", (0, 1)), (b"\x1b(Bab", (0, 2)),
+        (b"ab\x1b_Gm=1;QUJDREVGR0hJSktMTU5P\x1b\\c", (0, 3)), (b"a\x1bPq#0~~~~~~~~~~~~\x1b\\", (0, 1)),
     ]
     mal = 0
     for data, quiero in casos:
@@ -298,6 +300,7 @@ def main():
     mirar = 0.0                             # próxima vez que se consulta el foco
     quieto = 0.0                            # último movimiento del cursor
     intento = 0.0
+    salto = None                            # (posición, desde cuándo) de un salto por confirmar
     while True:
         ahora = time.monotonic()
         if activa and ahora >= mirar:
@@ -334,7 +337,7 @@ def main():
             vista.ultima = vista.cur.pos
 
         fds = [hy.ev] + ([vista.fd] if vista else [])
-        listos = select.select(fds, [], [], 0.25 if activa else None)[0]
+        listos = select.select(fds, [], [], (0.02 if salto else 0.25) if activa else None)[0]
         if hy.ev in listos:
             for l in hy.eventos():
                 if l.startswith("activewindow>>"):
@@ -353,14 +356,27 @@ def main():
                 espera = 0.05 if vista.cur.sync else 0.003
                 if not select.select([vista.fd], [], [], espera)[0]:
                     break
-            # oculto: el programa lo pasea mientras redibuja, no es donde se escribe
-            if vista and vista.cur.visible and vista.cur.pos != vista.ultima:
-                quieto = time.monotonic()
-                if vista.origen and vista.ultima:
-                    a, b = vista.esquina(vista.ultima), vista.esquina(vista.cur.pos)
-                    w, h = vista.origen[2:]
-                    hy.pedir(f'dispatch hl.dsp.event("nerv-cursor,{a[0]},{a[1]},{b[0]},{b[1]},{w},{h}")')
-                vista.ultima = vista.cur.pos
+        # oculto o a mitad de un redibujo: el programa lo pasea, no es donde se escribe
+        if not vista or not vista.cur.visible or vista.cur.sync:
+            salto = None
+        elif vista.cur.pos == vista.ultima:
+            salto = None
+        else:
+            pos, ahora = vista.cur.pos, time.monotonic()
+            quieto = ahora
+            u = vista.ultima
+            if u and (pos[0] != u[0] or abs(pos[1] - u[1]) > 3):
+                # los programas también saltan y vuelven al redibujar: vale si se queda
+                if not salto or salto[0] != pos:
+                    salto = (pos, ahora)
+                if ahora - salto[1] < SALTO_FIRME:
+                    continue
+            salto = None
+            if vista.origen and u:
+                a, b = vista.esquina(u), vista.esquina(pos)
+                w, h = vista.origen[2:]
+                hy.pedir(f'dispatch hl.dsp.event("nerv-cursor,{a[0]},{a[1]},{b[0]},{b[1]},{w},{h}")')
+            vista.ultima = pos
 
 
 def leer(fd):

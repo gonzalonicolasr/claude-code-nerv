@@ -14,6 +14,8 @@ ShaderEffect {
   property real t: 1
 
   function animar() { anim.restart() }
+  // x donde va la punta de la goma al escribir (misma cuenta que estela.frag)
+  function cola() { var s = Math.min(1, t / 0.4); return prev.x + (cur.x - prev.x) * s * s }
 
   x: Math.min(prev.x, cur.x) - margen
   y: Math.min(prev.y, cur.y) - margen

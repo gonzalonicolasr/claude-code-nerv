@@ -18,6 +18,7 @@ Item {
 
   property bool hayPrevio: false
   property point previo: Qt.point(0, 0)
+  readonly property real largoCola: 8 // máximo de la goma al escribir, en letras
   signal clic(point desde, point hasta)
   signal cursor(point desde, point hasta, real ancho, real alto)
 
@@ -70,6 +71,16 @@ Item {
         }
         function onCursor(desde, hasta, ancho, alto) {
           fxTexto.hs = Qt.vector2d(ancho / 2, alto / 2)
+          var dx = hasta.x - desde.x
+          var letra = Math.abs(hasta.y - desde.y) < alto / 2 && Math.abs(dx) <= ancho * 3.5
+          // escribiendo de corrido la cola sigue desde donde venía, como goma, en vez de
+          // volver a empezar en la letra anterior
+          if (letra && fxTexto.visible && fxTexto.texto === 2) {
+            var cola = fxTexto.cola() + win.modelData.x
+            if (Math.abs(fxTexto.cur.y + win.modelData.y - desde.y) < 1 && (desde.x - cola) * dx > 0)
+              desde = Qt.point(hasta.x - Math.sign(dx) * Math.min(Math.abs(hasta.x - cola), ancho * root.largoCola), desde.y)
+          }
+          fxTexto.texto = letra ? 2 : 1
           win.lanzar(fxTexto, desde, hasta)
         }
       }
