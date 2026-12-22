@@ -244,16 +244,18 @@ const YT_ICON = { prev: '\uf048', pause: '\uf04c', next: '\uf051', heart: '\uf00
 const YT_STOP_FILL = 'for p in $(pgrep -x bash); do tr "\\0" "\\n" </proc/$p/cmdline 2>/dev/null | grep -qx nerv-yt-fill && [ "$p" != $$ ] && kill "$p"; done; true'
 // Video opcional: el reproductor sigue siendo el de solo audio y este script de mpv, que se carga la
 // primera vez que se prende el chip, le suma el video como pista aparte. Así la cola, el mapa url→id y
-// la posición no se tocan. NERV manda `on`/`off` en YT_VIDEO_KEY; cerrar la ventana deja `closed`.
+// la posición no se tocan. NERV manda `on`/`off` en YT_VIDEO_KEY. Al cerrar la ventana el script deja en
+// ytClosedPath() dónde estaba: así cualquier sesión se entera con un stat, sin preguntarle nada a mpv.
 const YT_VIDEO_APP = 'nerv-yt-video'
 const YT_VIDEO_KEY = 'user-data/nerv-yt-video'
 const ytVideoPath = () => `${runDir}/nerv-yt-video.lua`
+const ytClosedPath = () => `${runDir}/nerv-yt-video.closed`
 let ytVideo = false
 type YtRect = { x: number; y: number; w: number; h: number }
 let ytWin: YtRect | undefined
-let ytPlacing = false
-export const ytVideoLua = (app: string, key: string, cookies: string, map: string) => `
-local APP, KEY, COOKIES, MAP = ${[app, key, cookies, map].map((x) => JSON.stringify(x)).join(', ')}
+let ytPlacing = 0
+export const ytVideoLua = (app: string, key: string, cookies: string, map: string, closed: string, hypr: string) => `
+local APP, KEY, COOKIES, MAP, CLOSED, HYPR = ${[app, key, cookies, map, closed, hypr].map((x) => JSON.stringify(x)).join(', ')}
 local on, turn, cache, busy, reloaded = false, 0, {}, {}, nil
 
 local function id_of(path)
@@ -275,15 +277,19 @@ local function resolve(id, cb)
   if c and mp.get_time() - c.at < 10800 then return cb(c.url) end
   if busy[id] then busy[id] = cb return end
   busy[id] = cb
-  mp.command_native_async({ name = 'subprocess', playback_only = false, capture_stdout = true, capture_stderr = true,
+  local limit
+  local run = mp.command_native_async({ name = 'subprocess', playback_only = false, capture_stdout = true, capture_stderr = true,
     args = { 'yt-dlp', '--cookies-from-browser', COOKIES, '-f', 'bestvideo[height<=480]/best[height<=480]', '-g', '--no-warnings', 'https://youtu.be/' .. id } },
     function(_, r)
+      if limit then limit:kill() end
       local url = r and (r.stdout or ''):match('^(http%S+)')
       if url then cache[id] = { url = url, at = mp.get_time() } end
       local done = busy[id]
       busy[id] = nil
       done(url)
     end)
+  -- Si yt-dlp se cuelga (llavero, red) se corta: el aviso de arriba llega sin URL y sigue el plan sin cookies.
+  if busy[id] then limit = mp.add_timeout(30, function() mp.abort_async_command(run) end) end
 end
 
 -- Deja resuelto el video del tema que sigue, así aparece apenas arranca.
@@ -356,9 +362,30 @@ mp.register_event('file-loaded', function()
 end)
 mp.observe_property('playlist-count', 'native', ahead)
 mp.observe_property(KEY, 'native', function(_, v) set(v == 'on') end)
-for _, k in ipairs({ 'CLOSE_WIN', 'q', 'Q' }) do
-  mp.add_forced_key_binding(k, 'nerv-cerrar-' .. k, function() mp.set_property(KEY, 'closed') end)
+local closing = false
+local function close()
+  if closing or not on then return end
+  closing = true
+  local run
+  local limit = mp.add_timeout(2, function() mp.abort_async_command(run) end)
+  run = mp.command_native_async({ name = 'subprocess', playback_only = false, capture_stdout = true, args = { 'hyprctl', '-i', HYPR, 'clients', '-j' } }, function(_, r)
+    limit:kill()
+    closing = false
+    if not on then return end
+    local win = {}
+    for _, c in ipairs(r and require('mp.utils').parse_json(r.stdout or '') or {}) do
+      if c.class == APP then win = { x = c.at[1], y = c.at[2], w = c.size[1], h = c.size[2] } end
+    end
+    local f = io.open(CLOSED .. '.tmp', 'w')
+    if f then
+      f:write((require('mp.utils').format_json(win)))
+      f:close()
+      os.rename(CLOSED .. '.tmp', CLOSED)
+    end
+    mp.set_property(KEY, 'off')
+  end)
 end
+for _, k in ipairs({ 'CLOSE_WIN', 'q', 'Q' }) do mp.add_forced_key_binding(k, 'nerv-cerrar-' .. k, close) end
 `
 // Dónde va la ventana: donde la dejó Gon si ese lugar sigue en algún monitor; si no, abajo a la derecha del que tiene foco.
 export const ytWinRect = (monitors: any[], saved?: YtRect): YtRect | undefined => {
@@ -4209,15 +4236,40 @@ function measure(el: any, width: number): number {
 const prefsPath = () => `${home}/.local/state/nerv/prefs.json`
 let prefsStamp = -1
 
-async function savePrefs($: any, patch: Record<string, unknown>) {
-  if (!home) return
+// Las escrituras van en fila: cada una lee lo que dejó la anterior.
+let prefsTail: Promise<void> = Promise.resolve()
+let prefsWaiting = 0
+function savePrefs($: any, patch: Record<string, unknown>): Promise<void> {
+  if (!home) return Promise.resolve()
+  prefsWaiting++
+  prefsTail = prefsTail.then(() => writePrefs($, patch)).catch(() => undefined).finally(() => void prefsWaiting--)
+  return prefsTail
+}
+
+async function writePrefs($: any, patch: Record<string, unknown>) {
+  const before = await $.fs.stat(prefsPath()).catch(() => undefined)
+  const raw = await $.fs.read(prefsPath()).catch(() => '')
   let cur: Record<string, unknown> = {}
-  try {
-    cur = JSON.parse((await $.fs.read(prefsPath()).catch(() => '')) || '{}')
-  } catch {}
+  // Si el archivo existe y no se puede leer, no se guarda: escribir sólo el cambio borraría las demás preferencias.
+  if (raw || before) {
+    try {
+      cur = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return
+  }
   await $.process.run(['mkdir', '-p', `${home}/.local/state/nerv`], { timeoutMs: 5000 }).catch(() => undefined)
-  await $.fs.write(prefsPath(), JSON.stringify({ ...cur, ...patch }) + '\n').catch(() => undefined)
-  prefsStamp = (await $.fs.stat(prefsPath()).catch(() => undefined))?.mtimeMs ?? prefsStamp
+  const tmp = `${prefsPath()}.${Math.random().toString(36).slice(2)}.tmp`
+  try {
+    await $.fs.write(tmp, JSON.stringify({ ...cur, ...patch }) + '\n')
+    await $.fs.rename(tmp, prefsPath())
+  } catch {
+    await $.fs.remove(tmp).catch(() => undefined)
+    return
+  }
+  // Si otra sesión había escrito antes, el sello queda viejo para que syncPrefs tome también lo suyo.
+  if (!before || before.mtimeMs === prefsStamp) prefsStamp = (await $.fs.stat(prefsPath()).catch(() => undefined))?.mtimeMs ?? prefsStamp
 }
 
 function enterTab($: any, id: string) {
@@ -4231,9 +4283,9 @@ function enterTab($: any, id: string) {
 }
 
 async function syncPrefs($: any) {
-  if (!home) return
+  if (!home || prefsWaiting) return
   const st = await $.fs.stat(prefsPath()).catch(() => undefined)
-  if (!st || st.mtimeMs === prefsStamp) return
+  if (!st || st.mtimeMs === prefsStamp || prefsWaiting) return
   prefsStamp = st.mtimeMs
   let p: any
   try {
@@ -4241,6 +4293,8 @@ async function syncPrefs($: any) {
   } catch {
     return
   }
+  // Mientras se leía, acá se eligió algo: se vuelve a leer cuando esté guardado.
+  if (prefsWaiting) return void (prefsStamp = -1)
   if (typeof p.theme === 'string' && p.theme !== themeId) applyTheme(p.theme)
   if ('pinned' in p) {
     const next = TABS.some((x) => x.id === p.pinned) ? p.pinned : ''
@@ -4934,7 +4988,16 @@ async function ytPoll($: any) {
 
 // La HYPRLAND_INSTANCE_SIGNATURE del entorno puede ser de una sesión vieja: vale la instancia que contesta.
 let hyprSig = ''
-async function hypr($: any, args: string[]): Promise<string> {
+let hyprTail: Promise<unknown> = Promise.resolve()
+let hyprWaiting = 0
+// De a uno por vez. Devuelve undefined si Hyprland no contesta o rechaza el pedido.
+function hypr($: any, args: string[]): Promise<string | undefined> {
+  hyprWaiting++
+  const out = hyprTail.then(() => hyprRun($, args)).catch(() => undefined).finally(() => void hyprWaiting--)
+  hyprTail = out
+  return out
+}
+async function hyprRun($: any, args: string[]): Promise<string | undefined> {
   const run = (argv: string[]) => $.process.run(['hyprctl', ...argv], { timeoutMs: 3000 }).catch(() => undefined)
   if (!hyprSig) {
     let found: any[] = []
@@ -4942,12 +5005,12 @@ async function hypr($: any, args: string[]): Promise<string> {
       found = JSON.parse((await run(['instances', '-j']))?.stdout || '[]')
     } catch {}
     for (const { instance } of found) if ((await run(['-i', instance, 'monitors', '-j']))?.exitCode === 0) hyprSig = instance
-    if (!hyprSig) return ''
+    if (!hyprSig) return undefined
   }
   const r = await run(['-i', hyprSig, ...args])
   if (r?.exitCode === 0) return String(r.stdout || '')
   hyprSig = ''
-  return ''
+  return undefined
 }
 const hyprJson = async ($: any, what: string): Promise<any[]> => {
   try {
@@ -4963,43 +5026,76 @@ const ytWinNow = async ($: any): Promise<YtRect | undefined> => {
 const sameRect = (a?: YtRect, b?: YtRect) => !!a && !!b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
 
 async function ytVideoToggle($: any) {
-  ytVideo = !ytVideo
+  const next = !ytVideo
+  ytVideo = next
   $.ui.invalidate('ui.render')
-  await savePrefs($, { ytVideo })
-  await ytVideoSet($, ytVideo)
+  await Promise.all([savePrefs($, { ytVideo: next }), ytVideoSet($, next)])
 }
 
-async function ytVideoSet($: any, on: boolean) {
-  if (!(await $.fs.stat(ytSock()).catch(() => undefined))) return
+// Los pedidos van en fila y gana el último: uno viejo se corta en cuanto llega otro.
+let ytSetTurn = 0
+let ytSetTail: Promise<void> = Promise.resolve()
+function ytVideoSet($: any, on: boolean): Promise<void> {
+  const mine = ++ytSetTurn
+  const placed = !ytPlacing
+  ytSetTail = ytSetTail.then(() => ytVideoApply($, on, placed, () => mine !== ytSetTurn)).catch(() => undefined)
+  return ytSetTail
+}
+
+async function ytVideoApply($: any, on: boolean, placed: boolean, stale: () => boolean) {
+  if (stale() || !(await $.fs.stat(ytSock()).catch(() => undefined))) return
   // El archivo del socket puede ser del reproductor anterior: se espera a que mpv conteste.
   let [pause, state] = [undefined, undefined] as any[]
-  for (let k = 0; k < 40; k++) {
+  for (let k = 0; k < 40 && !stale(); k++) {
     ;[pause, state] = await ytSend($, [['get_property', 'pause'], ['get_property', YT_VIDEO_KEY]]).catch(() => [])
     if (pause !== undefined) break
     await $.clock.sleep(250).catch(() => undefined)
   }
-  if (!on) {
+  if (stale()) return
+  const off = async () => {
     if (state !== undefined) await ytSend($, [['set_property', YT_VIDEO_KEY, 'off']]).catch(() => undefined)
-    return
+  }
+  if (!on) {
+    const at = placed && state === 'on' ? await ytWinNow($) : undefined
+    if (stale()) return
+    if (at && !sameRect(at, ytWin)) void savePrefs($, { ytWin: (ytWin = at) })
+    return off()
   }
   const monitors = await hyprJson($, 'monitors')
+  if (stale()) return
   const rect = ytWinRect(monitors, ytWin)
-  if (rect) {
-    // Regla en memoria de Hyprland (no toca ~/.config/hypr): la ventana ya nace flotando, fija, sin foco y
-    // sin barra. `move` es relativo al monitor con foco y no sale de él; `monitor` no sirve: se lleva el foco.
-    const m = monitors.find((x) => x.focused) || monitors[0]
-    await hypr($, ['eval', `hl.window_rule({ name = '${YT_VIDEO_APP}', match = { class = '^${YT_VIDEO_APP}$' }, float = true, pin = true, no_initial_focus = true, no_dim = true, opacity = '1 1', border_size = 0, tag = '-omarchy-titlebar', size = { ${rect.w}, ${rect.h} }, move = { ${rect.x - m.x}, ${rect.y - m.y} } })`])
+  const m = monitors.find((x) => x.focused) || monitors[0]
+  // Regla en memoria de Hyprland (no toca ~/.config/hypr): la ventana ya nace flotando, fija, sin foco y
+  // sin barra. `move` es relativo al monitor con foco y no sale de él; `monitor` no sirve: se lleva el foco.
+  const rule = rect && (await hypr($, ['eval', `hl.window_rule({ name = '${YT_VIDEO_APP}', match = { class = '^${YT_VIDEO_APP}$' }, float = true, pin = true, no_initial_focus = true, no_dim = true, opacity = '1 1', border_size = 0, tag = '-omarchy-titlebar', size = { ${rect.w}, ${rect.h} }, move = { ${rect.x - m.x}, ${rect.y - m.y} } })`]))
+  if (stale()) return
+  if (!rect || rule === undefined) {
+    // Sin la regla la ventana entraría al mosaico y se llevaría el foco: mejor no abrirla.
+    ytVideo = false
+    await savePrefs($, { ytVideo: false })
+    void ytWarn($, 'Hyprland no contesta: sigue sin video')
+    return off()
   }
-  if (state === undefined) await $.fs.write(ytVideoPath(), ytVideoLua(YT_VIDEO_APP, YT_VIDEO_KEY, YT_COOKIES, ytMapPath())).catch(() => undefined)
+  await $.fs.remove(ytClosedPath()).catch(() => undefined)
+  if (state === undefined) await $.fs.write(ytVideoPath(), ytVideoLua(YT_VIDEO_APP, YT_VIDEO_KEY, YT_COOKIES, ytMapPath(), ytClosedPath(), hyprSig)).catch(() => undefined)
+  if (stale()) return
   await ytSend($, [['set_property', YT_VIDEO_KEY, 'on'], ...(state === undefined ? [['load-script', ytVideoPath()]] : [])]).catch(() => undefined)
-  if (rect) void ytVideoPlace($, rect)
+  void ytVideoPlace($, rect, stale)
+}
+
+async function ytWarn($: any, text: string) {
+  ytNote = text
+  $.ui.invalidate('ui.render')
+  await $.clock.sleep(6000).catch(() => undefined)
+  if (ytNote === text) ytNote = ''
+  $.ui.invalidate('ui.render')
 }
 
 // Si la ventana nació en otro lado (quedó guardada en otro monitor), la lleva a su lugar.
-async function ytVideoPlace($: any, rect: YtRect) {
-  ytPlacing = true
+async function ytVideoPlace($: any, rect: YtRect, stale: () => boolean) {
+  ytPlacing++
   try {
-    for (let k = 0; k < 40 && ytVideo; k++) {
+    for (let k = 0; k < 40 && ytVideo && !stale(); k++) {
       const at = await ytWinNow($)
       if (at) {
         const win = `window = 'class:^${YT_VIDEO_APP}$'`
@@ -5009,22 +5105,37 @@ async function ytVideoPlace($: any, rect: YtRect) {
       await $.clock.sleep(250).catch(() => undefined)
     }
   } finally {
-    ytPlacing = false
+    ytPlacing--
   }
 }
 
+// Con la solapa a la vista: guarda el lugar cuando la ventana se queda quieta (dos lecturas iguales).
+let ytWinSeen: YtRect | undefined
 async function ytVideoPoll($: any, state: unknown) {
-  if (state === 'closed') {
-    ytVideo = false
-    await ytSend($, [['set_property', YT_VIDEO_KEY, 'off']]).catch(() => undefined)
-    await savePrefs($, { ytVideo })
-    return
-  }
-  if (state !== 'on' || ytPlacing) return
+  if (state !== 'on' || ytPlacing || hyprWaiting) return
+  const turn = ytSetTurn
   const at = await ytWinNow($)
-  if (!at || ytPlacing || sameRect(at, ytWin)) return
+  const still = sameRect(at, ytWinSeen)
+  ytWinSeen = at
+  if (!still || turn !== ytSetTurn || ytPlacing || sameRect(at, ytWin)) return
   ytWin = at
   await savePrefs($, { ytWin })
+}
+
+// La ventana se cerró, con cualquier solapa a la vista: se apaga el chip y se guarda dónde estaba.
+async function ytVideoClosed($: any) {
+  const turn = ytSetTurn
+  if (!(await $.fs.stat(ytClosedPath()).catch(() => undefined))) return
+  let at: any
+  try {
+    at = JSON.parse(await $.fs.read(ytClosedPath()))
+  } catch {}
+  if (turn !== ytSetTurn || !ytVideo) return
+  ytVideo = false
+  if (at?.w) ytWin = at
+  $.ui.invalidate('ui.render')
+  await savePrefs($, { ytVideo: false, ...(at?.w ? { ytWin: at } : {}) })
+  await $.fs.remove(ytClosedPath()).catch(() => undefined)
 }
 
 async function ytThumbFor($: any, id: string) {
@@ -6779,6 +6890,7 @@ export function register(on: any) {
     }
     $.clock.every(1000, () => {
       syncPrefs($)
+      if (ytVideo) void ytVideoClosed($)
     })
     $.clock.every(20000, () => {
       if (!quiet && !away) refreshLocal($)

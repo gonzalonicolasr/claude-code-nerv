@@ -637,6 +637,7 @@ test('la chinche fija la pestaña, una sesión nueva arranca ahí y tocarla de n
     files[e.path] = e.text
     return { value: undefined }
   })
+  on('fs.rename', async (_$: any, e: any) => ((files[e.to] = files[e.from]!), delete files[e.from], { value: undefined }))
   on('fs.read', async (_$: any, e: any) => ({ value: files[e.path] ?? '' }))
   on('process.run', async () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }))
   on('session.start', async (_$: any, e: any) => ({ cwd: e.cwd }))
@@ -665,6 +666,7 @@ test('si otra sesión fija una pestaña, la barra abierta salta a esa pestaña',
     stamp++
     return { value: undefined }
   })
+  on('fs.rename', async (_$: any, e: any) => ((files[e.to] = files[e.from]!), delete files[e.from], { value: undefined }))
   on('fs.read', async (_$: any, e: any) => ({ value: files[e.path] ?? '' }))
   on('fs.stat', async (_$: any, e: any) => {
     if (!(e.path in files)) throw new Error('ENOENT')
@@ -2967,7 +2969,8 @@ for (const [name, props, inner] of [
 
 // YOUTUBE con un reproductor simulado: la cola sale de lo que contesta mpv por el socket.
 const YT_TITLES = ['Small Town Kid - When the Feeling Is Gone (Lyric Video)', 'Bronski Beat - Smalltown Boy (Official Video) 🎵🎵', '久石譲 - 人生のメリーゴーランド ハウルの動く城 サウンドトラック', 'corto']
-const ytSession = async ($: any, on: any, props: any, pause = false, extra: { answers?: Record<string, any>; run?: (argv: string[]) => string | undefined } = {}) => {
+const YT_PREFS = '/h/.local/state/nerv/prefs.json'
+const ytSession = async ($: any, on: any, props: any, pause = false, extra: { answers?: Record<string, any>; run?: (argv: string[]) => string | undefined | Promise<string | undefined> } = {}) => {
   mock.env(on, { HOME: '/h', XDG_RUNTIME_DIR: '/r' })
   mock.store(on)
   const clock = mock.clock(on)
@@ -2976,10 +2979,22 @@ const ytSession = async ($: any, on: any, props: any, pause = false, extra: { an
   const items = Object.fromEntries(YT_TITLES.map((title, i) => ['idid' + i + 'xx', { id: 'idid' + i + 'xx', title, ch: 'Canal', d: i === 0 ? 3723 : 158 }]))
   const answers: Record<string, any> = Object.assign(extra.answers ?? {}, { 'time-pos': 14, duration: 156, pause, 'playlist-pos': 0, 'ao-volume': 35, 'media-title': YT_TITLES[0], playlist: YT_TITLES.map((_, i) => ({ filename: 'https://youtu.be/idid' + i + 'xx' })) })
   const wrote: Record<string, string> = {}
-  on('fs.write', async (_$: any, e: any) => ((wrote[e.path] = e.text), { value: undefined }))
+  const stamps: Record<string, number> = {}
+  const saves: any[] = []
+  let stamp = 1
+  on('fs.write', async (_$: any, e: any) => ((wrote[e.path] = e.text), (stamps[e.path] = ++stamp), { value: undefined }))
+  on('fs.rename', async (_$: any, e: any) => {
+    wrote[e.to] = wrote[e.from]!
+    stamps[e.to] = ++stamp
+    delete wrote[e.from]
+    if (e.to === YT_PREFS) saves.push(JSON.parse(wrote[e.to]!))
+    return { value: undefined }
+  })
+  on('fs.remove', async (_$: any, e: any) => (delete wrote[e.path], { value: undefined }))
   on('ui.open', async () => ({ value: { isPlaced: true } }))
   on('fs.stat', async (_$: any, e: any) => {
     if (e.path === '/r/nerv-yt.sock' || e.path === '/r/nerv-yt.json') return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }
+    if (e.path in wrote) return { value: { kind: 'file', size: 10, mtimeMs: stamps[e.path] ?? 1, isLink: false } }
     throw new Error('ENOENT')
   })
   on('fs.read', async (_$: any, e: any) => ({ value: e.path === '/r/nerv-yt.json' ? JSON.stringify({ items }) : wrote[e.path] ?? '' }))
@@ -2994,7 +3009,7 @@ const ytSession = async ($: any, on: any, props: any, pause = false, extra: { an
     }
     if (argv[0] === 'yt-dlp' && argv.includes('--flat-playlist'))
       return { value: { exitCode: 0, stderr: '', stdout: JSON.stringify({ entries: YT_TITLES.map((title, i) => ({ id: 'res' + i + 'xxxx', title, duration: i === 0 ? 3723 : 158 })) }) } }
-    const out = extra.run?.(argv)
+    const out = await extra.run?.(argv)
     if (out !== undefined) return { value: { exitCode: 0, stderr: '', stdout: out } }
     return { value: { exitCode: 1, stdout: '', stderr: '' } }
   })
@@ -3003,7 +3018,7 @@ const ytSession = async ($: any, on: any, props: any, pause = false, extra: { an
   await $.command.run({ command: 'nerv', args: 'yt algo' })
   await clock.advance(1500)
   const m: any = await ($ as any).ui.mount({ plugin: 'nerv', surface: 'terminal', component: 'Pane', requestId: 'nerv', props })
-  return { m, clock, ran, sent, wrote }
+  return { m, clock, ran, sent, wrote, saves }
 }
 // Ancho mínimo que necesita un elemento del dibujo si nada se parte en dos renglones.
 const ytText = (el: any): string => (typeof el === 'string' ? el : !el || typeof el !== 'object' ? '' : (el.props?.label ?? '') + [el.children ?? []].flat().map(ytText).join(''))
@@ -3148,21 +3163,127 @@ test('YOUTUBE: prender video suma el script sin reiniciar la cola, guarda dónde
   expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(false)
   answers['user-data/nerv-yt-video'] = 'on'
   await clock.advance(3000)
-  expect(JSON.parse(wrote['/h/.local/state/nerv/prefs.json']!).ytWin).toEqual({ x: 300, y: 200, w: 400, h: 225 })
-  // Cerrar la ventana apaga el chip y no le corta nada al reproductor.
-  sent.length = 0
-  answers['user-data/nerv-yt-video'] = 'closed'
-  await clock.advance(3000)
-  expect(sent.filter((c) => c[0] !== 'get_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'off']])
-  expect(JSON.parse(wrote['/h/.local/state/nerv/prefs.json']!).ytVideo).toBe(false)
+  expect(JSON.parse(wrote[YT_PREFS]!).ytWin).toEqual({ x: 300, y: 200, w: 400, h: 225 })
+  // Al cerrarla el script deja dónde estaba: se apaga el chip con otra solapa a la vista y sin procesos.
+  await m.press({ key: 'tab-git' })
+  await clock.advance(2000)
+  sent.length = ran.length = 0
+  wrote['/r/nerv-yt-video.closed'] = JSON.stringify({ x: 50, y: 60, w: 320, h: 180 })
+  await clock.advance(2000)
+  expect(sent).toEqual([])
+  expect(ran.some((a) => a[0] === 'hyprctl')).toBe(false)
+  expect(wrote['/r/nerv-yt-video.closed']).toBeUndefined()
+  expect(JSON.parse(wrote[YT_PREFS]!).ytWin).toEqual({ x: 50, y: 60, w: 320, h: 180 })
+  await m.press({ key: 'tab-yt' })
+  expect(JSON.parse(wrote[YT_PREFS]!).ytVideo).toBe(false)
   expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(true)
   // Prenderlo de nuevo no vuelve a cargar el script; apagarlo desde el chip sólo manda el aviso.
   sent.length = 0
   answers['user-data/nerv-yt-video'] = 'off'
   await m.press({ key: 'yt-video' })
+  await clock.advance(500)
+  answers['user-data/nerv-yt-video'] = 'on'
   await m.press({ key: 'yt-video' })
   await clock.advance(500)
   expect(sent.filter((c) => c[0] !== 'get_property')).toEqual([['set_property', 'user-data/nerv-yt-video', 'on'], ['set_property', 'user-data/nerv-yt-video', 'off']])
+})
+
+for (const clicks of [2, 3])
+  test(`YOUTUBE: ${clicks} clics seguidos en video dejan chip, disco y reproductor en el último`, async ($, on) => {
+    const answers: Record<string, any> = { 'user-data/nerv-yt-video': 'off' }
+    const { m, clock, sent, saves } = await ytSession($, on, PANE_PROPS, false, { answers, run: ytHyprland({ at: [1424, 794], size: [480, 270] }) })
+    await m.drawn()
+    delete answers.pause
+    sent.length = 0
+    const all = Array.from({ length: clicks }, () => m.press({ key: 'yt-video' }))
+    await clock.advance(1000)
+    answers.pause = false
+    await clock.advance(2000)
+    await Promise.all(all)
+    const last = clicks % 2 === 1
+    expect(saves.at(-1).ytVideo).toBe(last)
+    expect(ytFind(await m.drawn(), (k) => k === 'yt-video')[0].props.dimColor).toBe(!last)
+    expect(sent.filter((c) => c[0] === 'set_property').map((c) => c[2])).toEqual([last ? 'on' : 'off'])
+  })
+
+test('YOUTUBE: mientras se arrastra la ventana no se escribe; al quedarse quieta, una vez', async ($, on) => {
+  const win = { at: [300, 200], size: [400, 225] }
+  const answers: Record<string, any> = {}
+  const { m, clock, saves } = await ytSession($, on, PANE_PROPS, false, { answers, run: (a) => ytHyprland(win)(a) })
+  await m.drawn()
+  await m.press({ key: 'yt-video' })
+  answers['user-data/nerv-yt-video'] = 'on'
+  await clock.advance(4000)
+  saves.length = 0
+  for (let i = 1; i <= 5; i++) {
+    win.at = [300 + i * 10, 200]
+    await clock.advance(1000)
+  }
+  expect(saves).toHaveLength(0)
+  await clock.advance(5000)
+  expect(saves.map((p) => p.ytWin.x)).toEqual([350])
+})
+
+for (const [name, run] of [
+  ['no contesta', () => undefined],
+  ['rechaza la regla', (a: string[]) => (a[3] === 'eval' ? undefined : ytHyprland({ at: [0, 0], size: [1, 1] })(a))],
+] as [string, (a: string[]) => string | undefined][])
+  test(`YOUTUBE: si Hyprland ${name}, el video no se prende y la tarjeta lo dice un rato`, async ($, on) => {
+    const { m, clock, sent, saves } = await ytSession($, on, PANE_PROPS, false, { run })
+    await m.drawn()
+    sent.length = 0
+    await m.press({ key: 'yt-video' })
+    await clock.advance(500)
+    expect(sent.some((c) => c[0] !== 'get_property')).toBe(false)
+    expect(saves.at(-1).ytVideo).toBe(false)
+    const drawn = await m.drawn()
+    expect(ytFind(drawn, (k) => k === 'yt-video')[0].props.dimColor).toBe(true)
+    expect(JSON.stringify(drawn)).toContain('Hyprland no contesta')
+    await clock.advance(7000)
+    expect(JSON.stringify(await m.drawn())).not.toContain('Hyprland no contesta')
+  })
+
+test('YOUTUBE: con un hyprctl colgado no se lanza otro', async ($, on) => {
+  const answers: Record<string, any> = {}
+  let hang = false
+  let open: (() => void) | undefined
+  let live = 0
+  let most = 0
+  const real = ytHyprland({ at: [1424, 794], size: [480, 270] })
+  const run = async (argv: string[]) => {
+    if (argv[0] !== 'hyprctl') return undefined
+    most = Math.max(most, ++live)
+    if (hang) await new Promise<void>((r) => (open = r))
+    live--
+    return real(argv)
+  }
+  const { m, clock } = await ytSession($, on, PANE_PROPS, false, { answers, run })
+  await m.drawn()
+  await m.press({ key: 'yt-video' })
+  answers['user-data/nerv-yt-video'] = 'on'
+  await clock.advance(2000)
+  hang = true
+  await clock.advance(5000)
+  expect(live).toBe(1)
+  expect(most).toBe(1)
+  hang = false
+  open?.()
+})
+
+test('las preferencias se guardan de a una, con renombre, y un archivo ilegible no se pisa', async ($, on) => {
+  const { m, wrote, saves } = await ytSession($, on, PANE_PROPS)
+  wrote[YT_PREFS] = JSON.stringify({ theme: 'eva02', otra: 1 })
+  await Promise.all([m.press({ key: 'yt-video' }), m.press({ key: 'tab-pin' })])
+  expect(JSON.parse(wrote[YT_PREFS]!)).toMatchObject({ theme: 'eva02', otra: 1, pinned: 'yt' })
+  expect('ytVideo' in JSON.parse(wrote[YT_PREFS]!)).toBe(true)
+  expect(Object.keys(wrote).filter((k) => k.endsWith('.tmp'))).toEqual([])
+  for (const roto of ['', '{"theme":"ev', '[]']) {
+    saves.length = 0
+    wrote[YT_PREFS] = roto
+    await m.press({ key: 'tab-pin' })
+    expect(wrote[YT_PREFS]).toBe(roto)
+    expect(saves).toHaveLength(0)
+  }
 })
 
 test('YOUTUBE: con video prendido espera a que mpv conteste antes de pedirle la ventana', async ($, on) => {
@@ -3191,8 +3312,8 @@ test('YOUTUBE: la ventana sale donde quedó si ese lugar existe; si no, abajo a 
 })
 
 test('YOUTUBE: el script de video lleva los datos escapados y no deja `${}` sin resolver', () => {
-  const lua = ytVideoLua('app', 'user-data/x', 'chrome:"raro"', '/r/mapa')
-  expect(lua).toContain('local APP, KEY, COOKIES, MAP = "app", "user-data/x", "chrome:\\"raro\\"", "/r/mapa"')
+  const lua = ytVideoLua('app', 'user-data/x', 'chrome:"raro"', '/r/mapa', '/r/cerrada', 'firma')
+  expect(lua).toContain('local APP, KEY, COOKIES, MAP, CLOSED, HYPR = "app", "user-data/x", "chrome:\\"raro\\"", "/r/mapa", "/r/cerrada", "firma"')
   expect(lua.match(/\$\{[^}]*\}/g)).toEqual(['${media-title}'])
 })
 
