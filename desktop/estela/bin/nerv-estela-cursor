@@ -366,9 +366,10 @@ def main():
             quieto = ahora
             u = vista.ultima
             if u and (pos[0] != u[0] or abs(pos[1] - u[1]) > 3):
-                # los programas también saltan y vuelven al redibujar: vale si se queda
-                if not salto or salto[0] != pos:
-                    salto = (pos, ahora)
+                # los programas también saltan y vuelven al redibujar: vale si se queda, o si
+                # sigue de a poco en el renglón (tecla mantenida: si no, nunca se confirma)
+                sigue = salto and pos[0] == salto[0][0] and abs(pos[1] - salto[0][1]) <= 3
+                salto = (pos, salto[1] if sigue else ahora)
                 if ahora - salto[1] < SALTO_FIRME:
                     continue
             salto = None
